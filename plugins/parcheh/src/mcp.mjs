@@ -25,7 +25,7 @@ const tools = [
   },
   {
     name: 'start_room',
-    description: 'Share a selected project directory or create a brand-new empty project in a parcheh room. Returns the invitation, browser link and local accepted workspace.',
+    description: 'Share a selected project directory or create a brand-new empty project in a parcheh room. Open browserUrl for the host even in source-only mode. Show it first as “Open my room” and label inviteUrl “Share with others”. Never share browserUrl or open inviteUrl as the host.',
     properties: {
       continueFromRoom: {type:"string", description:"Explicitly fork a previous room hosted here. Use for older saved rooms with a verified local host history or to select an earlier branch."},
       source: path,

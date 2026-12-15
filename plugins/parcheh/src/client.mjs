@@ -217,7 +217,7 @@ function browserView(state, hasWebEntry = state.accepted?.hasWebEntry) {
     return { browserMode: 'development-server', browserUrl: url.href };
   }
   if (hasWebEntry) return { browserMode: 'project', browserUrl: state.browserUrl };
-  return { browserMode: 'source-only', browserUrl: null };
+  return { browserMode: 'source-only', browserUrl: state.browserUrl };
 }
 
 function localAppAddress(value) {
@@ -623,7 +623,8 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     const selected = newProject ? await createStarterProject(projectName) : await chooseSource(source);
     if (inside(selected, home) || inside(home, selected)) throw new Error('The source must exclude PARCHEH_HOME.');
     const parent = await chooseWorkspace(workspaceParent);
-    const lan = desktop && allowLanHttp && !env.PARCHEH_BIND ? desktopAddress() : null;
+    const relayOrigin = env.PARCHEH_PUBLIC_ORIGIN === '' ? undefined : (env.PARCHEH_RELAY_ORIGIN || undefined);
+    const lan = !relayOrigin && desktop && allowLanHttp && !env.PARCHEH_BIND ? desktopAddress() : null;
     const bind = env.PARCHEH_BIND || lan || '127.0.0.1';
     progress(15, 'Project selected');
     const port = Number(env.PARCHEH_PORT || 0);
@@ -634,13 +635,13 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       if (url.pathname !== '/' || url.search || url.hash) throw new Error('PARCHEH_PUBLIC_ORIGIN must contain only the origin.');
       publicOrigin = url.origin;
     }
-    if (!publicOrigin && !['127.0.0.1', '::1', 'localhost'].includes(bind)) {
+    if (!relayOrigin && !publicOrigin && !['127.0.0.1', '::1', 'localhost'].includes(bind)) {
       throw new Error('Set PARCHEH_PUBLIC_ORIGIN to the address that guests can reach.');
     }
     const { launchHost: startHost } = await import('./room-process.mjs');
     const launch = () => startHost({
       source: selected, continuityHome:home, continueFromRoom, deferPublish:true, displayName: name, storage: join(home, 'host-' + randomUUID()), bind, port, publicOrigin,
-      relayOrigin: env.PARCHEH_PUBLIC_ORIGIN === '' ? undefined : (env.PARCHEH_RELAY_ORIGIN || undefined),
+      relayOrigin,
       allowGuestInvite,
       sharingMode: sharingMode || 'instant',
       allowedEmails: allowedEmails || null,
@@ -669,13 +670,11 @@ export async function openClient(env = process.env, { getRoots = async () => [],
           if (!result.connected) throw Error('The project host still owns this room but could not be reached. Retry when the host responds.');
           const invite = await rpc(state.origin,id,'host-invite',state.memberToken,{});
           const parsed = parseInvite(invite.inviteUrl,allowLanHttp);
-          if (parsed.room !== id || parsed.origin !== new URL(state.browserUrl).origin) throw Error('The running room returned an invalid invitation.');
+          if (parsed.room !== id || parsed.origin !== new URL(relayOrigin || state.browserUrl).origin) throw Error('The running room returned an invalid invitation.');
           if (pointers !== undefined || actions !== undefined) {
             result.sharing = (await api.configure_browser({room:id,pointers,actions})).sharing;
           }
-          if (openPreview === true && desktop && result.browserUrl) await openPreviewUrl(result.browserUrl);
-          progress(100,'Ready');
-          return {...result, inviteUrl:invite.inviteUrl};
+          return readyView(await load(id), {...result, inviteUrl:invite.inviteUrl}, openPreview ?? true, progress);
         }
         await new Promise(done=>setTimeout(done,100));
       }
@@ -715,6 +714,23 @@ export async function openClient(env = process.env, { getRoots = async () => [],
   async function join_room({ inviteUrl, workspaceParent, displayName, pointers, actions, openPreview, email }, progress = () => {}) {
     const name = entryDisplayName(displayName);
     const { room, origin, inviteSecret, handoff, claim, email: urlEmail } = parseInvite(inviteUrl, allowLanHttp);
+    // A relay invitation and the host's private loopback view have different origins.
+    // Never send the owner's browser credential to a supplied tab handoff.
+    const saved = await readJson(statePath(room));
+    if (saved?.host && (saved.origin !== origin || !handoff)) {
+      const state = await load(room);
+      if (state.closed) throw new Error('This room has ended. Start a new room to continue.');
+      const current = await rpc(state.origin, room, 'invite', new URL(state.browserUrl).hash.slice(1));
+      const expected = parseInvite(current.inviteUrl, allowLanHttp);
+      if (origin !== expected.origin || inviteSecret !== expected.inviteSecret) {
+        throw new Error('This invitation does not match your active room. Copy a fresh link from the room.');
+      }
+      if (workspaceParent && await realpath(join(state.folder, '..')) !== await chooseWorkspace(workspaceParent)) {
+        throw new Error('This room already has a host workspace. Omit workspaceParent to reopen it.');
+      }
+      const result = await room_status({room});
+      return readyView(await load(room), {...result, role:'host'}, openPreview ?? true, progress);
+    }
     let claimToken = claim;
     let guestEmail = email || urlEmail;
     let deviceCert = null;
@@ -772,8 +788,16 @@ export async function openClient(env = process.env, { getRoots = async () => [],
           method: 'PUT',
           headers: { 'content-type': 'application/octet-stream' },
           body: enc,
-        });
-        if (!res.ok) throw new Error(`Failed to deliver tab handoff to relay (HTTP ${res.status}).`);
+          redirect: 'error',
+          signal: AbortSignal.timeout(5000),
+        }).catch(() => null);
+        if (!res?.ok) {
+          // Membership succeeded even if the invitation tab is unreachable.
+          return readyView(state, {
+            ...result, browserHandoff:'local-preview',
+            message:'You joined the room. Open your private preview because the invitation tab could not connect.',
+          }, openPreview ?? true, progress);
+        }
       } else {
         const res = await fetch(`${origin}/api/rooms/${room}/handoffs/${handoff}`, {
           method: 'PUT',
@@ -790,8 +814,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     }
     const parent = await chooseWorkspace(workspaceParent);
     progress(15, 'Invite checked');
-    const existing = await readJson(statePath(room));
-    if (existing) {
+    if (saved) {
       const state = await load(room);
       if (state.origin !== origin || await realpath(join(state.folder, '..')) !== parent) {
         throw new Error('That room is already bound to a different host or workspace on this device.');
@@ -816,7 +839,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
 
     let guestRelay = null;
     let activeState = null;
-    if (await isRelayOrigin(origin)) {
+    if ((env.PARCHEH_RELAY_ORIGIN && new URL(env.PARCHEH_RELAY_ORIGIN).origin === origin) || await isRelayOrigin(origin)) {
       const { connectGuestRelay } = await import('./relay-transport.mjs');
       const identity = await loadOrCreateDeviceIdentity(home);
       guestRelay = await connectGuestRelay({

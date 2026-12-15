@@ -37,8 +37,13 @@ export function prepareBrowserHandoff(link, onReady) {
 
   async function poll() {
     try {
-      if (!privKeyPromise) privKeyPromise = getPrivateKey();
+      // Older browsers can still join through the agent's own preview.
+      if (!privKeyPromise) privKeyPromise = getPrivateKey().catch(() => null);
       const privKey = await privKeyPromise;
+      if (!privKey) {
+        onReady(null, 'unavailable');
+        return;
+      }
       let response;
       if (endpointFamily === 'v1') {
         response = await fetch('/v1/rooms/' + room + '/handoffs/' + record.pubHex, {
@@ -58,10 +63,6 @@ export function prepareBrowserHandoff(link, onReady) {
           const v1Res = await fetch('/v1/rooms/' + room + '/handoffs/' + record.pubHex, {
             cache: 'no-store', credentials: 'omit', redirect: 'error',
           });
-          if (v1Res.status === 404 && apiRes.status === 403) {
-            onReady(null, 'expired');
-            return;
-          }
           endpointFamily = 'v1';
           response = v1Res;
         } else {

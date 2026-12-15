@@ -226,8 +226,9 @@ function openProject(roomId) {
     if (!url && !sourceMessage) {
       sourceMessage = document.createElement('p');
       sourceMessage.setAttribute('role','status');
-      sourceMessage.textContent = 'Your files are ready in your agent. The project preview will appear here when available.';
-      sourceMessage.style.cssText = 'position:absolute;top:1rem;left:1rem;margin:0;font:1rem/1.5 system-ui';
+      sourceMessage.textContent = 'You’re in the room. Invite a friend or ask your coding agent to build something. Your preview will appear here.';
+      document.title = 'Your room · parcheh';
+      sourceMessage.style.cssText = 'position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:min(85%,28rem);margin:0;text-align:center;font:1.2rem/1.5 system-ui;color:#254175';
       document.body.append(sourceMessage);
     } else if (url && sourceMessage) {
       sourceMessage.remove();

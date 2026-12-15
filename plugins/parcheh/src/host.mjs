@@ -203,6 +203,7 @@ async function serveHost(options, lock, continuation) {
   const effectiveRelayOrigin = relayOrigin || (process.env.PARCHEH_RELAY_ORIGIN || '').trim() || null;
   if (effectiveRelayOrigin) {
     bind = '127.0.0.1';
+    publicOrigin = undefined;
   }
   if (bind === '[::1]') bind = '::1';
   const advertised=publicAddress(bind,publicOrigin);

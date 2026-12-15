@@ -508,6 +508,11 @@ export function connectGuestRelay({
     const rawBroadcastListeners = [];
 
     let handshakeDone = false;
+    const deadline = setTimeout(() => {
+      reject(new Error('The room did not respond in 15 seconds. Check that the host is online and your network allows WebSockets.'));
+      ws.close();
+    }, 15000);
+    deadline.unref?.();
 
     function wakeCredit(transferId, ackIndex) {
       const prev = transferAcks.get(transferId) ?? -1;
@@ -550,12 +555,13 @@ export function connectGuestRelay({
 
     ws.addEventListener('error', err => {
       if (!handshakeDone) {
-        reject(err || new Error('WebSocket connection error'));
+        reject(new Error('Could not connect to the parcheh relay. Check your network and ask the host if the room is still open.', {cause:err}));
       }
     });
 
     ws.addEventListener('close', event => {
       closed = true;
+      clearTimeout(deadline);
       if (!handshakeDone) {
         reject(new Error(`WebSocket closed before handshake: ${event.code} ${event.reason}`));
       }
@@ -569,6 +575,16 @@ export function connectGuestRelay({
       const raw = Buffer.from(event.data);
       const decoded = decodeFrame(raw);
       if (decoded.error) return;
+
+      if (!handshakeDone && decoded.lane === LANES.SYSTEM) {
+        let notice;
+        try { notice = JSON.parse(decoded.payload.toString('utf8')); } catch { return; }
+        if (notice.type === 'host.offline') {
+          reject(new Error('The room host is offline. Ask them to reopen the room, then try again.'));
+          ws.close();
+        }
+        return;
+      }
 
       if (decoded.lane === LANES.CONTROL) {
         let msg;
@@ -618,6 +634,7 @@ export function connectGuestRelay({
 
           currentEpoch = welcomeObj.groupKeyEpoch;
           currentGroupKey = Buffer.from(welcomeObj.groupKeyHex, 'hex');
+          clearTimeout(deadline);
           handshakeDone = true;
 
           resolve(clientInterface);
