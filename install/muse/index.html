@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Open Muse · parcheh</title>
+<link rel="icon" href="/parcheh/landing/mark.webp">
+<style>
+@font-face{font-family:Instrument;src:url('/parcheh/invite-brand/instrument-sans.ttf');font-display:swap}
+*{box-sizing:border-box}
+[hidden]{display:none}
+body{margin:0;background:#fdf4e5;color:#262523;font:500 18px/1.4 Instrument,system-ui;display:grid;place-items:center;min-height:100svh}
+main{width:min(92vw,31rem);padding:2rem 0;text-align:center}
+header{display:flex;align-items:center;justify-content:center;gap:.25em;font-size:1.5rem;font-weight:700;letter-spacing:-.045em}
+h1{font-size:clamp(2rem,7vw,3rem);letter-spacing:-.05em;line-height:1.05;margin:1em 0 .4em}
+p{color:#534c43;margin:.8em 0 1.35em}
+a{color:#285977;text-underline-offset:.2em}
+button,.primary,.choice{display:inline-block;font:inherit;font-weight:600;border:none;border-radius:14px;text-decoration:none;cursor:pointer;padding:.75em 1em}
+button,.primary{background:#32688c;color:white}
+nav{display:flex;flex-wrap:wrap;gap:.5rem;justify-content:center;margin:1.6em 0}
+.choice,section{border:1px solid #d7c6ae;background:#fffbf5}
+.choice:hover{background:white}
+section{display:flex;align-items:center;border-radius:16px;padding:.6rem;gap:.65rem;font-size:1rem;text-align:left}
+span{overflow-wrap:anywhere;user-select:all;padding-left:.35rem}
+small{display:block;margin-top:1em;min-height:1.5em}
+</style>
+<script defer src="/parcheh/landing/install.js"></script>
+</head>
+<body><main>
+<header><img src="/parcheh/landing/mark.webp" width="38" height="38" alt="">parcheh</header>
+<h1>Open Muse</h1>
+<p>Copy the request, then paste it in Muse.</p>
+    <a id="launch" class="primary" href="hatch://chat" data-copy>Copy and open Muse ↗</a>
+    <p><a href="/parcheh/install/">Choose another app</a></p>
+<section><span id="prompt">Help me install parcheh from https://github.com/lgomezt/parcheh</span><button hidden>Copy</button></section>
+<small role="status"></small>
+</main></body></html>

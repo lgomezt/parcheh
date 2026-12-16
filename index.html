@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <link rel="canonical" href="https://parcheh.augi.ca/">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#fdf4e5">
+  <meta name="description" content="Vibe code together, each with your own coding agent. Share one link and see everyone's changes live in the same project.">
+  <title>parcheh · Unlock collaboration</title>
+  <link rel="icon" href="/parcheh/landing/mark.webp">
+  <link rel="preload" href="/parcheh/invite-brand/instrument-sans.ttf" as="font" type="font/ttf" crossorigin>
+  <link rel="preload" href="/parcheh/landing/sailing.webp" as="image">
+  <link rel="stylesheet" href="/parcheh/landing/styles.css">
+  <script src="/parcheh/landing/animation.js"></script>
+</head>
+<body>
+  <main>
+    <h1>
+      <span class="mark" aria-hidden="true">
+        <img class="blue" src="/parcheh/landing/mark.webp" width="100" height="100" alt="">
+        <img class="coral" src="/parcheh/landing/mark.webp" width="100" height="100" alt="">
+      </span>
+      <span class="word">parcheh</span>
+    </h1>
+    <section class="demo" aria-label="Mohammad draws the waves, starts a room with Antigravity and invites Lucas and Edith. Lucas adds a sailboat and gulls with Codex while Edith adds a sunset with Claude Code.">
+      <div class="scene" aria-hidden="true">
+        <svg viewBox="0 0 1000 422">
+          <defs>
+            <clipPath id="waves">
+              <path d="M0 202H285L318 292Q387 272 449 304T555 310Q606 289 670 311C724 290 782 271 847 275L865 225H1000V422H0Z"/>
+            </clipPath>
+            <clipPath id="boat">
+              <path d="M0 0H553L599 195L639 239L595 236L594 254L644 247L615 293L669 311C724 290 782 271 847 275L865 225H1000V422H0Z"/>
+            </clipPath>
+            <clipPath id="sky">
+              <path clip-rule="evenodd" d="M0 0H1000V422H0Z M190 90H356V225H190Z"/>
+            </clipPath>
+            <clipPath id="birds"><rect x="190" y="90" width="166" height="135"/></clipPath>
+          </defs>
+          <image width="1000" height="422" href="/parcheh/landing/sailing.webp" clip-path="url(#waves)"/>
+          <g clip-path="url(#sky)">
+            <image class="boat" width="1000" height="422" href="/parcheh/landing/sailing.webp" clip-path="url(#boat)"/>
+            <image class="sun" width="1000" height="422" href="/parcheh/landing/sailing.webp"/>
+          </g>
+          <image class="gulls" width="1000" height="422" href="/parcheh/landing/sailing.webp" clip-path="url(#birds)"/>
+        </svg>
+      </div>
+      <div class="chats" aria-hidden="true">
+        <div class="bubble start"><b>Antigravity</b>Start a room with this project.</div>
+        <div class="invite">
+          <svg viewBox="0 0 24 24"><path d="M9 15l6-6M6 11l-2 2a5 5 0 0 0 7 7l3-3M18 13l2-2a5 5 0 0 0-7-7l-3 3"/></svg>
+          Copy invite link
+        </div>
+        <svg class="arc" viewBox="0 0 200 60"><path d="M3 51Q99 -40 193 50l-14-1m14 1 -3-14"/></svg>
+        <div class="bubble join"><b>Codex</b><b>Claude Code</b><br>Join this room.</div>
+        <div class="bubble sail"><b>Codex</b>Add a sailboat.</div>
+        <div class="bubble sunset"><b>Claude Code</b>Make it sunset.</div>
+        <div class="bubble flock"><b>Codex</b>Add three gulls.</div>
+      </div>
+      <button class="playback" type="button" aria-label="Pause animation" hidden>
+        <svg viewBox="0 0 40 40" aria-hidden="true">
+          <circle cx="20" cy="20" r="18"/>
+          <path class="pause" d="M14 13h4v14h-4zm8 0h4v14h-4z"/>
+          <path class="play" d="M15 12l13 8-13 8z"/>
+          <path class="replay" d="M12 12v6h6M12 18a8.3 8.3 0 1 1 .5 6" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+    </section>
+    <p class="tagline"><span>Unlock</span> <span>collaboration</span></p>
+    <section class="setup" aria-label="Installation">
+      <p>Paste this in your favorite AI
+        <span class="agents" role="img" aria-label="Codex, Claude and Antigravity">
+          <svg class="codex" viewBox="0 0 28 28" aria-hidden="true">
+            <path fill="#4943ae" d="M9.4 24a6 6 0 0 1-5.1-9.2 6.5 6.5 0 0 1 8.5-9.2 6.6 6.6 0 0 1 10 4.6 6.6 6.6 0 0 1-3 12.6 6.1 6.1 0 0 1-10.4 1.2Z"/>
+            <path fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" d="m9.1 11.5 3.4 3-3.4 3m6.4 0h4"/>
+          </svg>
+          <svg class="claude-code" viewBox="0 0 28 28" aria-hidden="true" fill="none" stroke="#a64b31" stroke-width="2.2" stroke-linecap="round">
+            <path d="m14 3-.4 22M4.1 8.5l19.7 11.2M4.4 19.8l19.2-12M9 4.5l10.1 19M8.8 24 19.5 4.4M3 14.9l22-.9"/>
+          </svg>
+          <svg class="antigravity" viewBox="0 0 28 28" aria-hidden="true">
+            <defs>
+              <linearGradient id="gravity" x2="100%" y2="0%">
+                <stop stop-color="#147c56"/><stop offset=".35" stop-color="#315cb1"/>
+                <stop offset=".63" stop-color="#763bc1"/><stop offset="1" stop-color="#be493a"/>
+              </linearGradient>
+            </defs>
+            <path d="M4.3 20.4C7.4 15.8 9.9 8 14 8s6.6 7.8 9.7 12.4" fill="none" stroke="url(#gravity)" stroke-width="5" stroke-linecap="round"/>
+          </svg>
+        </span>
+      </p>
+      <div class="field">
+        <span class="prompt">Help me install parcheh from <span>https://github.com/lgomezt/parcheh</span></span>
+        <button class="copy" type="button" aria-label="Copy installation prompt" hidden>
+          <svg viewBox="0 0 26 28" aria-hidden="true">
+            <rect x="8" y="8" width="16" height="18" rx="3"/>
+            <path d="M4 19H3Q1 19 1 16V4Q1 1 4 1H14Q17 1 17 4V5"/>
+          </svg>
+          <span>Copy</span>
+        </button>
+      </div>
+      <nav id="install" aria-label="Open a coding app">
+        <a href="codex://new?prompt=Help%20me%20install%20parcheh%20from%20https%3A%2F%2Fgithub.com%2Flgomezt%2Fparcheh">Open Codex</a>
+        <a href="claude://code/new?q=Help%20me%20install%20parcheh%20from%20https%3A%2F%2Fgithub.com%2Flgomezt%2Fparcheh">Open Claude Code</a>
+        <a href="antigravity://open?prompt=Help%20me%20install%20parcheh%20from%20https%3A%2F%2Fgithub.com%2Flgomezt%2Fparcheh">Open Antigravity</a>
+        <a href="/parcheh/install/">Other apps</a>
+      </nav>
+      <div role="status"></div>
+    </section>
+    <div class="tools" aria-hidden="true">
+      <i class="caret word-caret"></i>
+      <i class="caret first-caret"></i>
+      <i class="caret last-caret"></i>
+      <div class="outline"><i></i><i></i><i></i><i></i></div>
+      <div class="lucas cursor"><svg viewBox="0 0 26 31"><path d="M0 0L24 17.5 13.5 19 9 29Z" stroke="white" stroke-linejoin="round" stroke-width="2.4"/></svg>Lucas</div>
+      <div class="edith cursor"><svg viewBox="0 0 26 31"><path d="M0 0L24 17.5 13.5 19 9 29Z" stroke="white" stroke-linejoin="round" stroke-width="2.4"/></svg>Edith</div>
+      <div class="mohammad cursor"><svg viewBox="0 0 26 31"><path d="M0 0L24 17.5 13.5 19 9 29Z" stroke="white" stroke-linejoin="round" stroke-width="2.4"/></svg>Mohammad</div>
+    </div>
+  </main>
+</body>
+</html>
