@@ -1,0 +1,25 @@
+name: parcheh public reachability
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 * * * *'
+permissions:
+  contents: read
+concurrency: parcheh-reachability
+jobs:
+  probe:
+    if: github.repository == 'lgomezt/parcheh' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check both public paths from multiple networks
+        run: node tools/check-regions.mjs
+      - name: Verify homepage, TLS and relay per address
+        if: always()
+        run: node tools/check-routes.mjs

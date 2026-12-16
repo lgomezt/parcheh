@@ -18,6 +18,7 @@ import {
   derivePeerSessionKeys,
 } from './relay-crypto.mjs';
 import { signDevicePayload, verifyDeviceSignature } from './device-identity.mjs';
+import { checkRelay, registrationRequest } from './relay-health.mjs';
 import { exportPack } from './git-pack.mjs';
 
 const CHUNK_SIZE = 48 * 1024;
@@ -93,12 +94,12 @@ export async function attachHostRelay({
   storage,
   onReady,
 }) {
-  const powRes = await fetch(`${relayOrigin}/v1/pow-challenge`);
+  const powRes = await registrationRequest(relayOrigin, '/v1/pow-challenge');
   if (!powRes.ok) throw new Error('Relay PoW challenge failed.');
   const { challenge, difficulty } = await powRes.json();
   const powNonce = solveChallenge(challenge, difficulty);
 
-  const roomRes = await fetch(`${relayOrigin}/v1/rooms`, {
+  const roomRes = await registrationRequest(relayOrigin, '/v1/rooms', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -474,7 +475,27 @@ export async function attachHostRelay({
   return ret;
 }
 
-export function connectGuestRelay({
+class RelayOpenError extends Error {}
+
+export async function connectGuestRelay(options) {
+  try {
+    return await openGuestRelay(options);
+  } catch (error) {
+    if (!(error instanceof RelayOpenError)) throw error;
+  }
+  await checkRelay(options.relayOrigin, options.roomId);
+  // A new socket lets Node try the origin's DNS addresses again. Never
+  // replay an admission, a signed hello or a rejected invitation.
+  options.onRetry?.();
+  try {
+    return await openGuestRelay(options);
+  } catch (error) {
+    if (!(error instanceof RelayOpenError)) throw error;
+    throw new Error('The parcheh relay responded, but the live connection failed twice. Try a network that allows WebSockets, then reopen the same link.');
+  }
+}
+
+function openGuestRelay({
   relayOrigin,
   roomId,
   inviteSecret,
@@ -508,10 +529,20 @@ export function connectGuestRelay({
     const rawBroadcastListeners = [];
 
     let handshakeDone = false;
-    const deadline = setTimeout(() => {
-      reject(new Error('The room did not respond in 15 seconds. Check that the host is online and your network allows WebSockets.'));
+    let opened = false;
+    function failHandshake(error) {
+      if (closed || handshakeDone) return;
+      closed = true;
+      clearTimeout(deadline);
+      reject(error);
       ws.close();
-    }, 15000);
+    }
+    function connectionFailed() {
+      failHandshake(opened
+        ? new Error('Connected to the parcheh relay, but the room did not finish connecting. Try the same link again.')
+        : new RelayOpenError());
+    }
+    const deadline = setTimeout(connectionFailed, 15000);
     deadline.unref?.();
 
     function wakeCredit(transferId, ackIndex) {
@@ -533,6 +564,8 @@ export function connectGuestRelay({
     }
 
     ws.addEventListener('open', () => {
+      if (closed) return;
+      opened = true;
       const handshakeSecret = (rejoinMemberId && reconnectSecret) ? reconnectSecret : inviteSecret;
       const { admitKey } = deriveInviteKeys(handshakeSecret, roomId);
       const signBuf = Buffer.from(`${roomId}:${guestX.publicKeyRaw.toString('hex')}:${nonce}:${timestamp}`, 'utf8');
@@ -553,18 +586,12 @@ export function connectGuestRelay({
       });
     });
 
-    ws.addEventListener('error', err => {
-      if (!handshakeDone) {
-        reject(new Error('Could not connect to the parcheh relay. Check your network and ask the host if the room is still open.', {cause:err}));
-      }
-    });
+    ws.addEventListener('error', connectionFailed);
 
-    ws.addEventListener('close', event => {
+    ws.addEventListener('close', () => {
+      connectionFailed();
       closed = true;
       clearTimeout(deadline);
-      if (!handshakeDone) {
-        reject(new Error(`WebSocket closed before handshake: ${event.code} ${event.reason}`));
-      }
       for (const [, p] of pendingRpcs) {
         p.reject(new Error('Tunnel connection closed.'));
       }
@@ -580,8 +607,7 @@ export function connectGuestRelay({
         let notice;
         try { notice = JSON.parse(decoded.payload.toString('utf8')); } catch { return; }
         if (notice.type === 'host.offline') {
-          reject(new Error('The room host is offline. Ask them to reopen the room, then try again.'));
-          ws.close();
+          failHandshake(new Error('The room host is offline. Ask them to reopen the room, then try again.'));
         }
         return;
       }
@@ -601,7 +627,7 @@ export function connectGuestRelay({
 
         if (msg.kind === 'hello_error') {
           if (!handshakeDone) {
-            reject(Object.assign(new Error(msg.message || 'Invitation rejected.'), { status: msg.status || 403 }));
+            failHandshake(Object.assign(new Error(msg.message || 'Invitation rejected.'), { status: msg.status || 403 }));
           }
           return;
         }
@@ -609,7 +635,7 @@ export function connectGuestRelay({
         if (msg.kind === 'welcome' && !handshakeDone) {
           const hostSignBuf = Buffer.from(`${roomId}:${guestX.publicKeyRaw.toString('hex')}:${msg.hostXPubHex}:${msg.hostEdPubHex}`, 'utf8');
           if (!verifyDeviceSignature(msg.hostEdPubHex, hostSignBuf, msg.sigHex)) {
-            reject(new Error('Invalid host signature in welcome.'));
+            failHandshake(new Error('Invalid host signature in welcome.'));
             return;
           }
 
@@ -628,7 +654,7 @@ export function connectGuestRelay({
             const dec = openChaCha(hostToPeerKey, Buffer.from(msg.encryptedWelcomeB64, 'base64'));
             welcomeObj = JSON.parse(dec.toString('utf8'));
           } catch (e) {
-            reject(new Error('Failed to decrypt welcome payload.'));
+            failHandshake(new Error('Failed to decrypt welcome payload.'));
             return;
           }
 

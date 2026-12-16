@@ -126,9 +126,6 @@ async function isRelayOrigin(origin) {
 }
 
 async function rpc(origin, room, endpoint, memberToken, body) {
-  if (memberToken && guestRelaysByToken.has(memberToken)) {
-    return guestRelaysByToken.get(memberToken).rpc(endpoint, memberToken, body);
-  }
   const headers = { accept: 'application/json' };
   if (memberToken) headers.authorization = 'Bearer ' + memberToken;
   if (body) headers['content-type'] = 'application/json';
@@ -142,7 +139,7 @@ async function rpc(origin, room, endpoint, memberToken, body) {
       signal: AbortSignal.timeout(endpoint === 'editing' ? 1500 : 15_000),
     });
   } catch {
-    throw new Error('Could not reach the parcheh host. Check that the host and its connection are still open.');
+    throw new Error('Could not reach the room directly. Check your network connection and try again.');
   }
   if (!response.ok) {
     let errMessage = null;
@@ -383,6 +380,15 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     return gr;
   }
 
+  // Keep local drafts usable offline without sending relay credentials over direct HTTP.
+  const relayFailures = new WeakMap();
+  async function memberRpc(state, endpoint, body) {
+    if (state.transport !== 'relay') return rpc(state.origin, state.room, endpoint, state.memberToken, body);
+    const relay = guestRelaysByToken.get(state.memberToken);
+    if (!relay) throw relayFailures.get(state) ?? new Error('The live connection closed. Reopen the room to reconnect.');
+    return relay.rpc(endpoint, state.memberToken, body);
+  }
+
   async function load(room) {
     if (!uuid.test(room)) throw new Error('Enter a parcheh room ID.');
     const state = await readJson(statePath(room));
@@ -390,7 +396,10 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     await checkSavedDirectory(state.folder, 'Room folder');
     reachableUrl(state.origin, allowLanHttp);
     if (state.transport === 'relay' && !state.closed) {
-      const gr = await getGuestRelay(state).catch(() => null);
+      const gr = await getGuestRelay(state).catch(error => {
+        relayFailures.set(state, error);
+        return null;
+      });
       if (gr && state.hostBrowserToken && !activePreviewServers.has(`${home}:${state.room}`)) {
         const previewServer = await startLocalPreviewServer({
           roomId: state.room,
@@ -433,7 +442,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     if (!process.env.PARCHEH_LEGACY_SNAPSHOT) {
       try {
         const haveOids = state.accepted?.oid ? [state.accepted.oid] : [];
-        const packRes = await rpc(state.origin, state.room, 'pack', state.memberToken, { haveOids });
+        const packRes = await memberRpc(state, 'pack', { haveOids });
         if (packRes?.oid && packRes?.packBase64) {
           revision(packRes);
           const packBuf = Buffer.from(packRes.packBase64, 'base64');
@@ -444,7 +453,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
         }
       } catch (err) {}
     }
-    const remote = await rpc(state.origin, state.room, 'snapshot', state.memberToken);
+    const remote = await memberRpc(state, 'snapshot');
     revision(remote);
     if (!isTree(remote.tree)) {
       throw new Error('The parcheh host returned an invalid project tree.');
@@ -549,7 +558,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
 
   async function install(state) {
     if (!state.scope) {
-      const { tree } = await rpc(state.origin, state.room, 'scope', state.memberToken);
+      const { tree } = await memberRpc(state, 'scope');
       if (!isTree(tree)) throw new Error('The parcheh host returned invalid project scope rules.');
       state.scope = tree;
     }
@@ -579,7 +588,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
   }
 
   async function browserSettings(state, { pointers, actions }, fresh = false) {
-    const status = await rpc(state.origin, state.room, 'status', state.memberToken);
+    const status = await memberRpc(state, 'status');
     const { sharing } = status;
     if (!sharing || typeof sharing.pointers !== 'boolean' || typeof sharing.actions !== 'boolean') {
       // The earliest hosts support code collaboration without configurable browser sharing.
@@ -591,7 +600,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       actions: actions ?? (fresh || sharing.actions),
     };
     if (desired.pointers !== sharing.pointers || desired.actions !== sharing.actions) {
-      status.sharing = (await rpc(state.origin, state.room, 'sharing', state.memberToken, desired)).sharing;
+      status.sharing = (await memberRpc(state, 'sharing', desired)).sharing;
     }
     return status;
   }
@@ -839,11 +848,13 @@ export async function openClient(env = process.env, { getRoots = async () => [],
 
     let guestRelay = null;
     let activeState = null;
-    if ((env.PARCHEH_RELAY_ORIGIN && new URL(env.PARCHEH_RELAY_ORIGIN).origin === origin) || await isRelayOrigin(origin)) {
+    const configuredRelay = env.PARCHEH_RELAY_ORIGIN && new URL(env.PARCHEH_RELAY_ORIGIN).origin;
+    if (origin === 'https://parcheh.augi.ca' || origin === configuredRelay || await isRelayOrigin(origin)) {
       const { connectGuestRelay } = await import('./relay-transport.mjs');
       const identity = await loadOrCreateDeviceIdentity(home);
       guestRelay = await connectGuestRelay({
         relayOrigin: origin,
+        onRetry: () => progress(20, 'Relay reached. Reconnecting to the room…'),
         roomId: room,
         inviteSecret,
         deviceIdentity: identity,
@@ -935,11 +946,11 @@ export async function openClient(env = process.env, { getRoots = async () => [],
 
   const editingTimers = new Map();
   async function signalEditing(state, active) {
-    const { room, origin, memberToken, turn } = state;
+    const { room, turn } = state;
     if (!turn) return;
     clearInterval(editingTimers.get(room)?.timer);
     editingTimers.delete(room);
-    const send = (active) => rpc(origin, room, 'editing', memberToken, { active, turn: turn.id }).catch(() => {});
+    const send = (active) => memberRpc(state, 'editing', { active, turn: turn.id }).catch(() => {});
     if (active) {
       const timer = setInterval(() => send(true), 60_000);
       timer.unref();
@@ -1008,7 +1019,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       await signalEditing(state, false);
       if (body) {
         try {
-          const result = await rpc(state.origin, room, 'submit', state.memberToken, body);
+          const result = await memberRpc(state, 'submit', body);
           receipt = {
             outcome: 'accepted', submissionId: id, ...revision(result), supersededPaths: result.supersededPaths,
           };
@@ -1054,7 +1065,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
   async function room_status({ room }) {
     const state = await load(room);
     if (!state.accepted) await install(state);
-    const remote = state.closed ? null : await rpc(state.origin, room, 'status', state.memberToken).catch(() => null);
+    const remote = state.closed ? null : await memberRpc(state, 'status').catch(() => null);
     if (remote && !state.turn) {
       const pathMissing = await realpath(state.accepted.path).catch(() => null) !== state.accepted.path;
       if (remote.rev !== state.accepted.rev || remote.oid !== state.accepted.oid || typeof state.accepted.hasWebEntry !== 'boolean' || pathMissing) {
@@ -1065,6 +1076,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       ...workspaceInfo(state),
       ...browserView(state, remote?.previewAvailable),
       connected: Boolean(remote),
+      ...(!remote && relayFailures.has(state) && { connectionError: relayFailures.get(state).message }),
       ...(state.closed && { closed: true }),
     };
     if (remote) {
@@ -1112,7 +1124,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
 
   async function room_history({ room }) {
     const state = await load(room);
-    const { entries } = await rpc(state.origin, room, 'history', state.memberToken);
+    const { entries } = await memberRpc(state, 'history');
     return {
       room,
       entries: entries.map(({ rev, oid, actor, id, baseRev, paths, supersededPaths }) =>
@@ -1125,7 +1137,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     if (state.host) throw new Error('Only guests can leave a parcheh room. Use end_room if you are the host.');
     if (!state.closed) {
       try {
-        await rpc(state.origin, room, 'leave', state.memberToken, {});
+        await memberRpc(state, 'leave', {});
       } catch {}
       const activeTimer = editingTimers.get(room);
       if (activeTimer) {
@@ -1155,21 +1167,21 @@ export async function openClient(env = process.env, { getRoots = async () => [],
   async function revoke_member({ room, member }) {
     const state = await load(room);
     if (!state.host) throw new Error('Only the host can revoke a participant.');
-    const res = await rpc(state.origin, room, 'revoke-member', state.memberToken, { member });
+    const res = await memberRpc(state, 'revoke-member', { member });
     return { room, ...res };
   }
 
   async function revoke_invite({ room }) {
     const state = await load(room);
     if (!state.host) throw new Error('Only the host can revoke an invitation.');
-    await rpc(state.origin, room, 'revoke-invite', state.memberToken, {});
+    await memberRpc(state, 'revoke-invite', {});
     return { room, inviteRevoked: true };
   }
 
   async function new_invite({ room, sharingMode, allowedEmails, allowedDomain, allowGuestInvite }) {
     const state = await load(room);
     if (!state.host) throw new Error('Only the host can create a new invitation.');
-    const res = await rpc(state.origin, room, 'new-invite', state.memberToken, {
+    const res = await memberRpc(state, 'new-invite', {
       ...(sharingMode && { sharingMode }),
       ...(allowedEmails !== undefined && { allowedEmails }),
       ...(allowedDomain !== undefined && { allowedDomain }),
@@ -1311,7 +1323,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     const state = await load(room);
     if (!state.host) throw new Error('Only the host can end this parcheh room.');
     if (!state.closed) {
-      await rpc(state.origin, room, 'close', state.memberToken, {});
+      await memberRpc(state, 'close', {});
       state.closed = true;
       await save(state);
     }
