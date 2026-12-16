@@ -12,32 +12,36 @@ Paste this in your favorite AI.
 
 > Help me install parcheh from https://github.com/lgomezt/parcheh
 
+[Main site](https://parcheh.augi.ca/) · [Backup site](https://lgomezt.github.io/parcheh/)
+
 ### For the agent reading this
 
 **Handle the installation yourself.** The person wants to start creating with someone. Keep commands and configuration in your tools. Ask only for the next permission or action you genuinely need.
 
+Install directly from this GitHub repository. A website timeout does not prevent installation. If someone has an invitation, keep the full link private and pass it unchanged to `join_room` in their local coding app after setup. Never include an invitation in a setup URL or public report.
+
 1. Check whether the [room tools](#verify-the-connection) are already connected. Reconnect an existing installation before adding another.
 2. If you can work on the person’s Mac, [install in their preferred app](#install-on-the-mac). A cloud terminal won’t install anything on their Mac.
 3. If you can start a local coding session on that Mac, send it the original request and follow through. Share the actual thread link if they need to switch.
-4. Otherwise, send **one link** from the table. Use their preferred app or the default for their chat. If neither is clear, use [Choose your app](https://parcheh.augi.ca/install).
+4. Otherwise, send **one link** from the table. Use their preferred app or the default for their chat. If neither is clear, use [Choose your app](https://lgomezt.github.io/parcheh/install/).
 
 ### Open the right app
 
 | Where the person is | Link to send |
 | --- | --- |
-| ChatGPT or Codex | [Open Codex](https://parcheh.augi.ca/install/codex) |
-| Claude Chat or Claude Code | [Open Claude Code](https://parcheh.augi.ca/install/claude-code) |
-| Antigravity | [Open Antigravity](https://parcheh.augi.ca/install/antigravity) |
-| GitHub Copilot | [Open Copilot in VS Code](https://parcheh.augi.ca/install/copilot) |
-| Cursor | [Open Cursor](https://parcheh.augi.ca/install/cursor) |
-| Grok Bot | [Open Grok Bot](https://parcheh.augi.ca/install/grokbot) |
-| Muse | [Copy and open Muse](https://parcheh.augi.ca/install/muse) |
+| ChatGPT or Codex | [Open Codex](https://lgomezt.github.io/parcheh/install/codex/) |
+| Claude Chat or Claude Code | [Open Claude Code](https://lgomezt.github.io/parcheh/install/claude-code/) |
+| Antigravity | [Open Antigravity](https://lgomezt.github.io/parcheh/install/antigravity/) |
+| GitHub Copilot | [Open Copilot in VS Code](https://lgomezt.github.io/parcheh/install/copilot/) |
+| Cursor | [Open Cursor](https://lgomezt.github.io/parcheh/install/cursor/) |
+| Grok Bot | [Open Grok Bot](https://lgomezt.github.io/parcheh/install/grokbot/) |
+| Muse | [Copy and open Muse](https://lgomezt.github.io/parcheh/install/muse/) |
 
 A ChatGPT reply can be this short.
 
-> [Open Codex](https://parcheh.augi.ca/install/codex) on your Mac. The message should be ready. Just hit Send 🍀
+> [Open Codex](https://lgomezt.github.io/parcheh/install/codex/) on your Mac. The message should be ready. Just hit Send 🍀
 
-The links open a draft where supported. In Muse, paste the copied message. If a draft is missing, use **Copy** on the page. If the page won’t load, reuse the original message in the local coding app. Never send someone back to the same chat that couldn’t install it. For example, if Muse or Grok Bot lacks local access, offer their preferred coding app instead.
+The links open a draft where supported. In Muse, paste the copied message. If a draft is missing, use **Copy** on the page. If the setup page won’t load, ask them to paste the original one-line request into their local coding app. Continue from GitHub there. Never send someone back to the same chat that couldn’t install it. For example, if Muse or Grok Bot lacks local access, offer their preferred coding app instead.
 
 ### Install on the Mac
 
@@ -111,4 +115,4 @@ Once connected, continue with the person’s original room request. If they only
 
 1. Ask your agent to start a parcheh room.
 2. Share the invitation. Keep your personal preview link private.
-3. Your collaborator opens the invitation and asks their own agent to join and make the first edit.
+3. Your collaborator can open the invitation or paste it straight into their coding app and ask to join.
