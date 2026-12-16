@@ -1,6 +1,7 @@
 import { lookup } from 'node:dns/promises';
 import { request } from 'node:https';
 import { isIP } from 'node:net';
+import { networkInterfaces } from 'node:os';
 import { pathToFileURL } from 'node:url';
 
 const site = 'parcheh.augi.ca';
@@ -21,7 +22,9 @@ export function probe({ hostname = site, port = 443, address, path, timeout = 10
     }
     const req = request({
       hostname, port, path, ca, agent: false, rejectUnauthorized: true,
-      ...(address && { family: isIP(address), lookup: (_, opts, cb) => cb(null, address, isIP(address)) }),
+      // Complete lookup after TLS has initialized, even for an unavailable address family.
+      ...(address && { family: isIP(address), lookup: (_, opts, cb) =>
+        queueMicrotask(() => cb(null, address, isIP(address))) }),
     }, res => {
       result.status = res.statusCode;
       const edge = res.headers['x-parcheh-route'];
@@ -67,7 +70,16 @@ export async function checkRoutes(candidates = []) {
     })),
   ]);
   const healthy = automatic.every(c => c.ok);
-  const degraded = routes.some(route => route.checks.some(c => !c.ok));
+  const ipv6 = Object.values(networkInterfaces()).flat().some(n =>
+    n.family === 'IPv6' && !n.internal && n.scopeid === 0);
+  for (const route of routes) {
+    if (!ipv6 && isIP(route.address) === 6 && route.checks.every(c =>
+      ['ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL', 'EAFNOSUPPORT'].includes(c.error))) {
+      route.unavailable = 'No usable local IPv6 interface';
+      console.warn('::warning::IPv6 is untested on this machine.');
+    }
+  }
+  const degraded = routes.some(route => !route.unavailable && route.checks.some(c => !c.ok));
   return { timestamp, site, status: !healthy ? 'unreachable' : degraded ? 'degraded' : 'healthy', automatic, routes };
 }
 
