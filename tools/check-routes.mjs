@@ -83,9 +83,24 @@ export async function checkRoutes(candidates = []) {
   return { timestamp, site, status: !healthy ? 'unreachable' : degraded ? 'degraded' : 'healthy', automatic, routes };
 }
 
+// Installation checks must work independently of the homepage and never take an invite.
+export async function checkSetup(run = probe) {
+  const check = () => run({ path: '/healthz', timeout: 6000 });
+  let result = await check();
+  if (!result.ok && ['timeout', 'ETIMEDOUT', 'EAI_AGAIN', 'ECONNRESET'].includes(result.error)) {
+    result = await check();
+  }
+  return { timestamp: new Date().toISOString(), relay: result.ok ? 'reachable' : 'unreachable',
+    ...(result.ok ? {} : { stage: result.stage, error: result.error, status: result.status }) };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const candidates = process.argv.slice(2);
-  if (candidates.length > 4 || candidates.some(ip => !isIP(ip))) {
+  if (candidates.length === 1 && candidates[0] === '--setup') {
+    const report = await checkSetup();
+    console.log(JSON.stringify(report));
+    process.exitCode = report.relay === 'reachable' ? 0 : 1;
+  } else if (candidates.length > 4 || candidates.some(ip => !isIP(ip))) {
     console.error('Usage: node tools/check-routes.mjs [candidate-IP ...] (up to four). Never enter an invitation.');
     process.exitCode = 64;
   } else {
