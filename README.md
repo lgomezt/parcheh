@@ -129,13 +129,13 @@ Keep these steps in your tools. Preserve the original request and invitation. Ne
 
 Install the Codex marketplace plugin or the Antigravity Mac kit once. Starting with 0.5.1, parcheh checks for signed runtime updates in the background. Keep working as usual. A running project stays on its current version. The next time the coding app starts parcheh and the previous helper is free, the new version takes over.
 
-There’s no update message to type. If a download fails, you can keep using the previous version. Updating keeps your project history, drafts and approval settings in place. The app’s plugin list may still show the original installer version. Changes to app permissions, plugin instructions or the bundled Node executable can still require an installer update.
+As of 0.5.4, updates also include the Mac helper that groups related changes. You can keep your 0.5.1 installer. There’s no update message to type. If a download fails, you can keep using the previous version. Updating keeps your project history, drafts and approval settings in place. The app’s plugin list may still show the original installer version. Changes to app permissions, plugin instructions or the bundled Node executable can still require an installer update.
 
 If you’re testing with an older pilot install, finish the current room first. Use the [installation steps](#install-on-the-mac) once to replace it with the installer that supports updates. A coding app may ask you to reload when the plugin itself changes.
 
 ## How to use it
 
-1. Ask your agent to start a room. On an Apple silicon Mac with parcheh 0.5.3, the short address in chat, your browser and **Invite** is the same. Keep the host Mac awake.
+1. Ask your agent to start a room. On an Apple silicon Mac with parcheh 0.5.3 or later, the short address in chat, your browser and **Invite** is the same. Keep the host Mac awake.
 2. Send the address privately. An empty room starts with **Anyone with the link**. Guests can edit immediately. An existing project starts with **Only people I invite**. Tell the host agent whom to invite. Admitted editors get the project and its accepted history.
 3. Open the link in Chrome. Choose your coding app and send the prepared message. Or click **Copy request**, paste it into your coding chat and send. If you already have the link in chat, ask your agent to join directly.
 4. Return to the original tab. Allow local access if asked. You’ll see the project or a blank canvas with everyone’s cursors. If the connection is interrupted, keep the tab open and use **Try again**.

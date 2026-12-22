@@ -1,17 +1,23 @@
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { chmodSync, existsSync, lstatSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-// Updated JavaScript runs from the device cache. Keep using the native
-// caption helper that was installed beside the kit's Node executable.
-const native = dirname(process.execPath);
-const executable = basename(native)==='runtime' ? join(native,'checkpoint-model')
-  : fileURLToPath(new URL('../runtime/checkpoint-model', import.meta.url));
+const updated = fileURLToPath(new URL('./checkpoint-model.bin', import.meta.url));
+const installed = fileURLToPath(new URL('../runtime/checkpoint-model', import.meta.url));
 const source = fileURLToPath(new URL('./checkpoint-model.swift', import.meta.url));
 
 async function describe(input) {
   if (process.platform !== 'darwin') return;
+  let executable = installed;
+  // The v1 launcher verifies the update contents and writes every file as 0600.
+  if (existsSync(new URL('../release.json', import.meta.url))) {
+    try {
+      const file = lstatSync(updated);
+      if (!file.isFile()) return;
+      if (!(file.mode & 0o100)) chmodSync(updated, 0o700);
+      executable = updated;
+    } catch { return; }
+  }
   const bundled = existsSync(executable);
   if (!bundled && !existsSync('/Library/Developer/CommandLineTools/usr/bin/swift')) return;
   return new Promise(resolve => {
