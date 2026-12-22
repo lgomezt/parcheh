@@ -26,7 +26,11 @@ export async function roomVersions(history, floor, main) {
     selected,
     clear,
     describe,
-    author: rev => known(rev)?.actor,
+    working(rev) {
+      const entry = known(rev);
+      const checkpoint = rev > floor && entry?.id ? { id:entry.id, title:entry.title } : {};
+      return { actor:entry?.actor, checkpoint };
+    },
     ordered(fn) {
       const result = queue.then(fn);
       queue = result.catch(() => {});
@@ -40,6 +44,8 @@ export async function roomVersions(history, floor, main) {
       const versions = entries.slice(floor - 1).map((entry) => {
         const { rev, actor, at, title } = entry;
         const line = rev === floor ? 0 : entry.line || 0;
+        const parent = entry.parentRev ?? rev - 1;
+        const linked = parent > floor && entry.caption?.previousId && entry.caption.previousId === known(parent)?.id;
         heads.set(line, rev);
         return {
           rev,
@@ -49,12 +55,12 @@ export async function roomVersions(history, floor, main) {
           ...(rev > floor && {
             title,
             count: entry.paths.length,
-            parent: entry.parentRev ?? rev - 1,
+            parent,
             source: entry.sourceRev,
             recovered: entry.recovered,
             summary: entry.caption?.summary,
-            related: entry.caption?.previousId && entry.caption.previousId === entries[(entry.parentRev ?? rev - 1) - 1]?.id
-              ? entry.caption.related : undefined,
+            related: linked ? entry.caption.related : undefined,
+            ...(linked && entry.caption.sameRequest && {sameRequest:true}),
           }),
         };
       });

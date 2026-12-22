@@ -38,7 +38,9 @@ export function independentView(series, readBase, readChange, name, roomUrl) {
       const id = rev(i+1);
       list.push({rev:id, id:step.id, actor:name, at:step.at, title:step.title,
         line:step.pinned ? id : parent.line, parent:parent.rev, count:step.paths.length, paths:step.paths,
-        summary:step.caption?.summary, related:step.caption?.related, caption:step.caption, local:true});
+        summary:step.caption?.summary, caption:step.caption, local:true,
+        ...(parent.id && step.caption?.previousId === parent.id &&
+          {related:step.caption.related, sameRequest:step.caption.sameRequest})});
     }
     return list;
   }

@@ -6,10 +6,10 @@ const link = new URL(location.pathname + location.hash, location.origin);
 const invitationKey = 'parcheh:invitation:' + link.pathname;
 const invitePattern = /^#[a-zA-Z0-9_-]{16,256}$/;
 const clients = {
-  codex: { compose: 'codex://new', parameter: 'prompt' },
-  'claude-code': { compose: 'claude://code/new', parameter: 'q' },
+  codex: { compose: 'codex://threads/new?prompt=', instruction: 'Send the draft in Codex. If ChatGPT opens, select Codex first.' },
+  'claude-code': { compose: 'claude://code/new?q=', instruction: 'Send the draft in Claude Code.' },
+  antigravity: { compose: 'antigravity://open?prompt=', instruction: 'Send the draft in Antigravity.' },
 };
-const setupHint = '\nIf parcheh is missing, help me install it from https://github.com/lgomezt/parcheh before joining.';
 
 const roomMeta = document.querySelector('meta[name=parcheh-room]');
 const tab = roomMeta && crypto.randomUUID();
@@ -20,7 +20,6 @@ if (!roomMeta && !link.hash) {
 if (roomMeta) {
   if (location.search || location.hash) history.replaceState(null,'',location.pathname);
   mount();
-  connectRoom();
 } else if (location.pathname.startsWith('/room/')) {
   element('message').textContent = 'This link is no longer active. Ask the host for the current room link.';
 } else if (invitePattern.test(link.hash)) {
@@ -39,10 +38,10 @@ function launchApp(url) {
 
 function mount() {
   const choices = [...document.querySelectorAll('[data-client]')];
-  const other = choices.find(choice => choice.dataset.client === 'other');
   const prompt = element('prompt');
   const manual = element('manual');
   const status = element('status');
+  const agentChosen = roomMeta && connectRoom();
   let selection;
   let preparedUrl;
   let interaction = 0;
@@ -76,15 +75,27 @@ function mount() {
   }
 
   function buildJoinRequest(token, emailHint = activeEmailParam) {
-    if (roomMeta) return 'Use parcheh’s join_room tool directly. Do not open the link.\n' + location.origin + location.pathname + '\nUse tabId ' + tab + '.';
-    let urlStr = preparedUrl || link.href;
-    if (token) urlStr += '&claim=' + token;
-    else if (emailHint) urlStr += '&email=' + encodeURIComponent(emailHint);
-    return 'Join this parcheh room: ' + urlStr;
+    const lines = ['Use parcheh’s join_room tool directly. Do not open the link.'];
+    if (roomMeta) {
+      lines.push(location.origin + location.pathname, 'Use tabId ' + tab + '.');
+    } else {
+      let urlStr = preparedUrl || link.href;
+      if (token) urlStr += '&claim=' + token;
+      else if (emailHint) urlStr += '&email=' + encodeURIComponent(emailHint);
+      lines.push(urlStr);
+    }
+    lines.push('If parcheh is missing, help me install it from https://github.com/lgomezt/parcheh before joining.');
+    return lines.join('\n');
   }
 
   function showPrompt(request) {
+    const client = clients[selection.dataset.client];
+    element('instructions').textContent = (client
+      ? client.instruction + ' If the draft is missing, copy the prompt below.'
+      : 'Copy this prompt, paste it in your coding agent and send it.') +
+      (roomMeta ? ' This tab will become the room.' : '');
     manual.value = request;
+    manual.hidden = Boolean(client);
     prompt.hidden = false;
   }
 
@@ -97,7 +108,7 @@ function mount() {
     manual.value = '';
 
     if (roomMeta) {
-      element('message').textContent = 'Send the request in your coding agent. This tab will become the room.';
+      agentChosen();
     } else if (policy.sharingMode === 'email') {
       const emailInput = element('guest-email');
       const emailVal = emailInput?.value?.trim() || '';
@@ -123,7 +134,7 @@ function mount() {
         }
         if (res && res.ok) {
           const prov = await res.json().catch(() => null);
-          if (prov?.claimToken) activeClaimToken = prov.claimToken;
+          if (attempt === interaction && prov?.claimToken) activeClaimToken = prov.claimToken;
         }
       } catch {}
     } else if (policy.sharingMode === 'restricted') {
@@ -134,29 +145,11 @@ function mount() {
       if (claimSection) claimSection.hidden = false;
     }
 
-    const request = buildJoinRequest(activeClaimToken);
-    const client = clients[choice.dataset.client];
-    if (client) {
-      const compose = new URL(client.compose);
-      compose.searchParams.set(client.parameter, request + setupHint);
-      launchApp(compose.href);
-      return;
-    }
-    if (choice === other) {
-      showPrompt(request);
-      return;
-    }
-    const copied = await copyText(request);
     if (attempt !== interaction) return;
+    const request = buildJoinRequest(activeClaimToken);
     showPrompt(request);
-    if (copied) {
-      status.textContent = 'Copied.';
-      launchApp('antigravity://');
-    } else {
-      manual.focus();
-      manual.select();
-      status.textContent = 'Select and copy the prompt.';
-    }
+    const client = clients[choice.dataset.client];
+    if (client) launchApp(client.compose + encodeURIComponent(request));
   };
 
   const claimInput = element('claim-email');
@@ -196,6 +189,7 @@ function mount() {
     if (attempt !== interaction) return;
     status.textContent = copied ? 'Copied.' : 'Select and copy the prompt.';
     if (!copied) {
+      manual.hidden = false;
       manual.focus();
       manual.select();
     }
@@ -214,7 +208,7 @@ function mount() {
     element('copy').disabled = waiting;
     if (state === 'unavailable' && !selection) status.textContent = handoffUnavailable;
     else if (url && status.textContent === handoffUnavailable) status.textContent = '';
-    if (!waiting && !prompt.hidden && selection === other) showPrompt(buildJoinRequest(activeClaimToken));
+    if (!waiting && !prompt.hidden) showPrompt(buildJoinRequest(activeClaimToken));
   });
   element('flow').hidden = false;
   if (!roomMeta) showPreview();
@@ -294,30 +288,38 @@ function connectRoom() {
   frame.allow = 'clipboard-write';
   frame.style.cssText = 'position:fixed;inset:0;border:0;width:100%;height:100%;opacity:0;pointer-events:none';
   const main = document.querySelector('main');
-  let permission;
+  // Probe immediately for returning members. Keep connection feedback
+  // separate from the policy and draft, and quiet until a handoff starts.
+  const connection = document.createElement('p');
+  connection.className = 'quiet';
+  connection.setAttribute('aria-live', 'polite');
+  let permission, started = false;
   navigator.permissions?.query({name:'local-network-access'}).then(result => {
     permission = result;
     result.onchange = () => {
-      if (result.state === 'granted' && !reconnect.hidden) reconnect.click();
+      if (result.state === 'granted' && attempts) retryConnection();
     };
   }).catch(() => {});
   let retry, attempts = 0;
   const reconnect = document.createElement('button');
   reconnect.type = 'button';
+  reconnect.className = 'action';
   reconnect.textContent = 'Try again';
   reconnect.hidden = true;
-  element('message').after(reconnect);
-  reconnect.onclick = () => {
+  element('flow').append(connection, reconnect);
+  reconnect.onclick = retryConnection;
+  function retryConnection() {
     attempts = 0;
     reconnect.hidden = true;
-    element('message').textContent = 'Connecting to this computer…';
+    connection.textContent = started ? 'Connecting to this computer…' : '';
     connect();
-  };
+  }
   function connect() {
     clearTimeout(retry);
     const denied = permission?.state === 'denied';
-    if (++attempts === 5 || denied) {
-      element('message').textContent = 'Waiting for parcheh on this computer. If your browser asks, allow local access to see the project.';
+    attempts++;
+    if (started && (attempts === 5 || denied)) {
+      connection.textContent = 'Waiting for parcheh on this computer. If your browser asks, allow local access to see the project.';
       reconnect.hidden = false;
     }
     if (denied) return;
@@ -329,7 +331,7 @@ function connectRoom() {
     const data = event.data;
     if (data?.type === 'parcheh:bridge') {
       clearTimeout(retry);
-      if (!reconnect.hidden) element('message').textContent = '';
+      connection.textContent = '';
       reconnect.hidden = true;
       attempts = 0;
       frame.contentWindow.postMessage({type:'parcheh:room',room:roomMeta.content,code:location.pathname.slice(6),tab},local);
@@ -339,6 +341,7 @@ function connectRoom() {
         history.replaceState(null,'',url.pathname);
       }
       document.title = data.title || 'Your room · parcheh';
+      started = true;
       main.hidden = true;
       frame.style.opacity = '1';
       frame.style.pointerEvents = 'auto';
@@ -351,10 +354,14 @@ function connectRoom() {
       frame.style.pointerEvents = 'none';
       main.hidden = false;
       document.body.style.overflow = '';
-      element('message').textContent = 'Reconnecting. You can keep this tab open.';
+      if (started) connection.textContent = 'Reconnecting. You can keep this tab open.';
       if (data.type === 'parcheh:offline') connect();
     }
   });
   document.body.append(frame);
   connect();
+  return () => {
+    started = true;
+    if (attempts) retryConnection();
+  };
 }

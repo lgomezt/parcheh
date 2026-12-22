@@ -93,8 +93,8 @@ function thumbnail(html) {
   return frame;
 }
 
-// A group is consecutive work on one line by the same author. Keep any
-// checkpoint with a visitor or a fork independently reachable in the graph.
+// Multiple publications answering one message count once. The first save of
+// that message carries the model's decision about the preceding message.
 export function groupVersions(data) {
   const roots = new Set(data.versions.filter((v) => v.line === v.rev).map((v) => v.parent));
   const visible = new Set([...roots, ...data.people.map((p) => p.rev)]);
@@ -103,19 +103,17 @@ export function groupVersions(data) {
   for (const item of data.versions.toReversed()) {
     const group = last.get(item.line),
       newer = group?.at(-1);
-    if (
-      newer &&
-      item.parent &&
-      !visible.has(item.rev) &&
-      !item.source &&
-      !newer.source &&
-      newer.parent === item.rev &&
-      newer.actor === item.actor &&
-      (newer.related ?? (Math.abs(newer.at - item.at) <= 15 * 60_000))
-    ) {
-      group.push(item);
+    const adjacent = newer && item.parent && !visible.has(item.rev) && !item.source &&
+      !newer.source && newer.parent === item.rev && newer.actor === item.actor;
+    if (adjacent && newer.sameRequest) {
+      (newer.earlier ??= []).push(item);
+      newer.parent = item.parent;
+      newer.related = item.related;
+      newer.sameRequest = item.sameRequest;
+    } else if (adjacent && newer.related === true) {
+      group.push({...item});
     } else {
-      last.set(item.line, [item]);
+      last.set(item.line, [{...item}]);
       groups.push(last.get(item.line));
     }
   }
@@ -181,12 +179,15 @@ function historyMarkup(data, expanded, mode, target) {
     v.title ||
     (v.recovered && 'Offline changes') ||
     (v.source
-      ? 'Made this Main'
+      ? versions.get(v.source)?.title || 'Restored version'
       : !v.parent
         ? 'Started the project'
         : 'Updated ' + v.count + (v.count === 1 ? ' file' : ' files'));
-  const latest = data.local ? 'My changes' : 'Main';
-  const name = (rev) => (rev === main ? latest : title(versions.get(rev)));
+  const name = (rev) => title(versions.get(rev));
+  const badge = (rev) => rev === main
+    ? '<span class="versionBadge">' + (data.local ? 'Latest' : icon('star', 11) + 'Main') + '</span>'
+    : '';
+  const groups = groupVersions(data);
   const dock =
     '<div class="glass dock"><span class="cap">' +
     people(here)
@@ -196,6 +197,7 @@ function historyMarkup(data, expanded, mode, target) {
     '</span><strong>' +
     escape(name(here)) +
     '</strong>' +
+    badge(here) +
     (here === main ? '' : button('main', icon('back', 14) + (data.local ? 'Back to latest' : 'Back to Main'), 'return')) +
     '</div>';
   if (mode === 'confirm') {
@@ -214,6 +216,7 @@ function historyMarkup(data, expanded, mode, target) {
   }
   if (mode === 'detail') {
     const v = versions.get(target);
+    const earlier = groups.flat().find(change => change.rev === target)?.earlier;
     const old = !data.heads.includes(target),
       visitor = people(target)[0];
     const label =
@@ -237,6 +240,7 @@ function historyMarkup(data, expanded, mode, target) {
       button('history', icon('back'), 'ico', 'Back to Changes history') +
       avatar(v.actor) +
       escape(v.actor) +
+      badge(target) +
       '<time>' +
       escape(time(v.at)) +
       '</time>' +
@@ -247,8 +251,12 @@ function historyMarkup(data, expanded, mode, target) {
       escape(title(v)) +
       '</h3>' +
       (v.summary && v.summary !== title(v) ? '<p>' + escape(v.summary) + '</p>' : '') +
+      (earlier ? '<details class="earlier"><summary>Earlier saves for this change</summary>' +
+        earlier.map(save => button('pick-' + save.rev, '<time>' + escape(time(save.at)) + '</time>' +
+          escape(title(save)) + icon('arrow', 13),
+          'attempt', 'Open earlier save ' + title(save) + ' at ' + time(save.at))).join('') + '</details>' : '') +
       (v.recovered && v.rev === v.line ? '<p>Shared after reconnecting. Main kept its changes.</p>' : '') +
-      (v.source ? '<p>From ' + escape(name(v.source)) + '</p>' : '') +
+      (v.source ? '<p>Made this version Main.</p>' : '') +
       '<div class="line">' +
       (visitor ? presence(target) + '<span>here now</span>' : icon('people', 16) + 'Nobody here right now') +
       '</div>' +
@@ -259,21 +267,21 @@ function historyMarkup(data, expanded, mode, target) {
     );
   }
   const lanes = new Map([[0, 8]]);
-  const feed = groupVersions(data)
+  const feed = groups
     .map((group) => {
       const v = group[0],
         rev = v.rev,
         grouped = group.length > 1,
         open = expanded.has(rev);
       if (!lanes.has(v.line)) lanes.set(v.line, 16 + ((lanes.size - 1) % 3) * 6);
-      const heading = name(rev),
+      const heading = title(group.at(-1)),
         who = presence(rev);
       const words =
         '<span class="words"><span class="rowTitle">' +
-        escape(heading) +
+        '<span>' + escape(heading) + '</span>' +
+        badge(rev) +
         icon('arrow', 15) +
         '</span>' +
-        (rev === main ? '<span class="by">' + escape(title(v)) + '</span>' : '') +
         '<span class="by">' +
         avatar(v.actor) +
         escape(v.actor) +
@@ -324,7 +332,7 @@ function historyMarkup(data, expanded, mode, target) {
           'pick-' + rev,
           shot(rev, grouped ? 'stack' : '') + words,
           'row' + (rev === here ? ' here' : ''),
-          'Open ' + heading + ' by ' + v.actor,
+          'Open ' + heading + ' by ' + v.actor + (rev === main ? (data.local ? ', latest' : ', Main') : ''),
         ) +
         count +
         '</div>' +
@@ -346,86 +354,109 @@ function historyMarkup(data, expanded, mode, target) {
 
 function movable(root, toggle, close) {
   const orb = root.querySelector('#orb'),
-    frame = document.querySelector('iframe');
-  let drag,
-    moved = false,
-    spot;
-  const clamp = (n, limit) => Math.max(6, Math.min(n, limit - 6));
+    frame = document.querySelector('iframe'),
+    scene = root.querySelector('#scene');
+  // The resting point is proportional to the usable area. At least one
+  // coordinate is always 0 or 1, even after rotating or resizing the window.
+  let anchor = {x:1, y:1}, drag, moved = false, snap;
+  const clamp = (n, max, inset = 6) => Math.max(inset, Math.min(n, max - inset));
+  function bounds() {
+    const gap = Math.max(0, Math.min(18, (Math.min(innerWidth, innerHeight) - 52) / 2));
+    return {gap, width:innerWidth - 52 - 2*gap, height:innerHeight - 52 - 2*gap};
+  }
+  function nearest(x, y) {
+    const {gap, width, height} = bounds();
+    const dx = Math.min(x - gap, gap + width - x);
+    const dy = Math.min(y - gap, gap + height - y);
+    // Near a corner let both edges attract the button.
+    return {
+      x: dx <= dy || dx <= 32 ? Number(x > gap + width/2) : (x - gap) / width,
+      y: dy < dx || dy <= 32 ? Number(y > gap + height/2) : (y - gap) / height,
+    };
+  }
   function place() {
-    const w = innerWidth,
-      h = innerHeight;
-    const x = clamp(spot?.x ?? w - 70, w - 52),
-      y = clamp(spot?.y ?? h - 70, h - 52);
+    const w = innerWidth, h = innerHeight;
+    const {gap, width, height} = bounds();
+    const x = Math.round(gap + width * anchor.x), y = Math.round(gap + height * anchor.y);
     function put(el, x, y) {
       el.style.left = clamp(x, w - el.offsetWidth) + 'px';
       el.style.top = clamp(y, h - el.offsetHeight) + 'px';
       el.style.right = el.style.bottom = 'auto';
     }
     put(orb, x, y);
-    const panel = root.querySelector('.panel'),
-      dock = root.querySelector('.dock');
-    const left = x + 26 > w / 2;
+    const panel = root.querySelector('.panel'), dock = root.querySelector('.dock');
     if (panel) {
-      const width = panel.offsetWidth,
-        height = panel.offsetHeight;
-      let px = left ? x + 52 - width : x,
-        py = y - height - 11;
-      if (py < 6) {
-        py = y + 63;
-        if (py + height > h - 6) {
-          px = left ? x - width - 10 : x + 62;
-          py = y + 26 - height / 2;
-          if (px < 6 || px + width > w - 6) {
-            put(orb, x, h - 62);
-            py = h - height - 75;
-          }
+      // Fit the controls around the chosen edge without displacing the mark.
+      const left = x + 26 > w / 2, above = y + 26 > h / 2;
+      const across = (left ? x : w - x - 52) - 16;
+      const vertical = (above ? y : h - y - 52) - 16;
+      const stack = dock && dock.offsetWidth > across;
+      const row = dock ? dock.offsetHeight + 9 : 0;
+      panel.style.maxHeight = '';
+      const beside = panel.offsetHeight > vertical && across >= panel.offsetWidth;
+      const limit = beside ? h - 12 - row : vertical - (stack ? row : 0);
+      panel.style.maxHeight = Math.max(0, limit) + 'px';
+      const pw = panel.offsetWidth, ph = panel.offsetHeight;
+      if (beside) {
+        const px = left ? x - pw - 10 : x + 62;
+        const py = clamp(y + 26 - (ph + row) / 2, h - ph - row);
+        put(panel, px, py);
+        if (dock) put(dock, left ? x - dock.offsetWidth - 10 : px, py + ph + 9);
+      } else {
+        const offset = stack ? row : 0;
+        put(panel, left ? x + 52 - pw : x, above ? y - ph - 10 - offset : y + 62 + offset);
+        if (dock) {
+          if (stack) put(dock, x + 26 - dock.offsetWidth / 2, above ? y - row : y + 61);
+          else put(dock, left ? x - dock.offsetWidth - 9 : x + 61, y + 4);
         }
       }
-      put(panel, px, py);
-    }
-    if (dock) {
-      const dx = left ? x - dock.offsetWidth - 9 : x + 61;
-      const dy = orb.offsetTop + 4;
-      if (dx < 6 || dx + dock.offsetWidth > w - 6) {
-        put(orb, left ? w - 60 : 8, orb.offsetTop);
-        put(dock, left ? w - dock.offsetWidth - 68 : 68, dy);
-      } else put(dock, dx, dy);
     }
     const status = root.querySelector('#status');
     put(status, x + 52 - status.offsetWidth, y > 60 ? y - status.offsetHeight - 9 : y + 60);
     rail(root);
   }
+  function interrupt() {
+    snap?.cancel();
+    snap = undefined;
+    orb.classList.remove('settling');
+  }
   orb.onpointerdown = (e) => {
     if (!e.isPrimary || e.button !== 0 || drag) return;
-    drag = {
-      id: e.pointerId,
-      x: e.clientX,
-      y: e.clientY,
-      left: orb.offsetLeft,
-      top: orb.offsetTop,
-      events: frame.style.pointerEvents,
-    };
+    const {left, top} = orb.getBoundingClientRect();
+    interrupt();
+    drag = {id:e.pointerId, x:e.clientX, y:e.clientY, left, top,
+      originX:orb.offsetLeft, originY:orb.offsetTop, events:frame.style.pointerEvents};
     moved = false;
     orb.setPointerCapture(e.pointerId);
     frame.style.pointerEvents = 'none';
   };
   orb.onpointermove = (e) => {
     if (e.pointerId !== drag?.id) return;
-    const dx = e.clientX - drag.x,
-      dy = e.clientY - drag.y;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
     if (!moved && Math.hypot(dx, dy) <= 4) return;
-    if (!moved) root.querySelector('#scene').classList.add('moving');
+    if (!moved) scene.classList.add('moving');
     moved = true;
-    spot = { x: clamp(drag.left + dx, innerWidth - 52), y: clamp(drag.top + dy, innerHeight - 52) };
-    orb.style.transform = 'translate3d(' + (spot.x - drag.left) + 'px,' + (spot.y - drag.top) + 'px,0)';
+    drag.toX = clamp(drag.left + dx, innerWidth - 52);
+    drag.toY = clamp(drag.top + dy, innerHeight - 52);
+    orb.style.transform = 'translate3d(' + (drag.toX - drag.originX) + 'px,' + (drag.toY - drag.originY) + 'px,0)';
   };
   function end(e) {
     if (!drag || (e.pointerId !== undefined && drag.id !== e.pointerId)) return;
-    frame.style.pointerEvents = drag.events;
+    const {events, toX, toY} = drag;
     drag = undefined;
+    frame.style.pointerEvents = events;
     orb.style.transform = '';
-    root.querySelector('#scene').classList.remove('moving');
-    if (moved) close();
+    scene.classList.remove('moving');
+    if (!moved) return;
+    anchor = nearest(toX, toY);
+    close();
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const dx = toX - orb.offsetLeft, dy = toY - orb.offsetTop;
+    if (Math.hypot(dx,dy) < 1) return;
+    orb.classList.add('settling');
+    snap = orb.animate([{transform:'translate3d(' + dx + 'px,' + dy + 'px,0)'}, {transform:'none'}],
+      {duration:220, easing:'cubic-bezier(.2,.85,.3,1)'});
+    snap.onfinish = interrupt;
   }
   orb.onpointerup = orb.onpointercancel = orb.onlostpointercapture = end;
   orb.onclick = (e) => {
@@ -436,15 +467,24 @@ function movable(root, toggle, close) {
     toggle();
   };
   orb.onkeydown = (e) => {
-    if (!['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
+    if (!['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown'].includes(e.key) || drag) return;
     e.preventDefault();
-    spot = {
-      x: orb.offsetLeft + 16 * ((e.key === 'ArrowRight') - (e.key === 'ArrowLeft')),
-      y: orb.offsetTop + 16 * ((e.key === 'ArrowDown') - (e.key === 'ArrowUp')),
-    };
+    interrupt();
+    const {width, height} = bounds();
+    const horizontal = e.key === 'ArrowRight' || e.key === 'ArrowLeft';
+    const axis = horizontal ? 'x' : 'y', other = horizontal ? 'y' : 'x';
+    const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 16 : -16;
+    // Move along an edge or cross to the opposite edge with an inward arrow.
+    anchor[axis] = Number.isInteger(anchor[other])
+      ? clamp(anchor[axis] + step / Math.max(1,horizontal ? width : height), 1, 0)
+      : Number(step > 0);
     place();
   };
-  window.addEventListener('resize', place);
+  window.addEventListener('resize', () => {
+    if (drag) end({});
+    interrupt();
+    place();
+  });
   window.addEventListener('blur', (e) => {
     end(e);
     close();

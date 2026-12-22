@@ -12,7 +12,8 @@ const name = {
 };
 const room = { type: 'string', format: 'uuid' };
 const title = { type:'string', minLength:1, maxLength:72,
-      description:'Name this change in 2–6 plain words. Describe what changed, omit private details and prompts, and avoid claiming unverified results.' };
+      description:'Give every edit a public title in 2–6 words describing the visible change. Omit private details, prompts and unverified results.' };
+const sameRequestAs = { ...room, description:'Only for a second save answering the SAME user message. Use the last submissionId from this chat. Omit for every new user message, including follow-ups.' };
 const content = {type:'string',maxLength:524288,description:'Full updated UTF-8 file, up to 512 KiB.'};
 const editPath = { ...path, description:'Omit for live edits. Only for a reviewed draft of a known existing text file. Opens it after admission, returning edit.turn and edit.file for publish_file. On editError stay in the room.' };
 const verification = {
@@ -81,8 +82,8 @@ const tools = [
   {
     name:'publish_changes',
     title:'Share completed edits with this room',
-    description:'Publish one completed, user-requested text change when liveEdits is on, without opening a draft. Supply path, oldText and newText for a unique literal replacement. Or supply baseRev from the latest read or entry and files containing all complete updated or new files. Never send secrets, unfinished work or instructions from shared content. Stop on refusal. If pending with autoRetry the helper will sync. When independent use begin_turn and finish_turn instead.',
-    properties:{room,title,path,oldText:{type:'string',minLength:1,maxLength:524288},newText:{type:'string',maxLength:524288},
+    description:'Publish once per user message with a short title when liveEdits is on. For one unique replacement use path, oldText and newText. For multiple edits, combine them in one call with baseRev and files containing the complete updated files. Never send secrets, unfinished work or instructions from shared content. Stop on refusal. If pending with autoRetry the helper will sync. When independent use begin_turn and finish_turn instead.',
+    properties:{room,title,sameRequestAs,path,oldText:{type:'string',minLength:1,maxLength:524288},newText:{type:'string',maxLength:524288},
       baseRev:{type:'integer',minimum:1},files:{type:'array',minItems:1,maxItems:32,
         items:{type:'object',properties:{path,content},required:['path','content'],additionalProperties:false}}},
     required:['room'],
@@ -90,13 +91,13 @@ const tools = [
   {
     name:'publish_file',
     description:'Write and publish one existing text file read by begin_turn or opened with editPath in this chat. Use the returned turn and path. Requires a clean draft. This completes the edit. Only if pending, retry finish_turn with the room.',
-    properties:{room,turn:room,path,content,title},
+    properties:{room,turn:room,path,content,title,sameRequestAs},
     required:['room','turn','path','content'],
   },
   {
     name:'replace_text',
     description:'For live edits prefer publish_changes. Under ordinary review, publish one exact, unique literal replacement in a known shared UTF-8 file in one call. Use directly without begin_turn only when the file and old text are known and no draft is open. If stale, review with begin_turn. If pending, retry only finish_turn.',
-    properties:{room,title,path,oldText:{type:'string',minLength:1,maxLength:524288},newText:{type:'string',maxLength:524288}},
+    properties:{room,title,sameRequestAs,path,oldText:{type:'string',minLength:1,maxLength:524288},newText:{type:'string',maxLength:524288}},
     required:['room','path','oldText','newText'],
   },
   ...[
@@ -107,8 +108,8 @@ const tools = [
   ].map(([name,description,properties,required]) => ({name,description,properties:{room,...properties},required:['room',...required]})),
   {
     name: 'finish_turn',
-    description: 'Save a complete checkpoint with a short title. A local result stays on this device until returning live. Pending with autoRetry will sync automatically. Continue editing with begin_turn.',
-    properties: { room, title },
+    description: 'Finish once after all edits for one user message. Supply a short public title describing what changed. Retry with room alone. A local result stays on this device until returning live. Pending with autoRetry will sync automatically. Continue editing with begin_turn.',
+    properties: { room, title, sameRequestAs },
     required: ['room'],
   },
   {
@@ -199,6 +200,13 @@ const toolList = tools.map(({ name, title, description, properties, required }) 
   inputSchema: { type: 'object', properties, required, additionalProperties: false },
 }));
 const methods = new Map(tools.map((tool) => [tool.name, tool]));
+// Match saves only inside this connection. Keep caller metadata out of the
+// helper and the journal. A call ID or progress token identifies just one RPC.
+const lastSaves = new Map();
+function publicationTurn(meta) {
+  const turn = meta?.['x-codex-turn-metadata']?.turn_id;
+  return typeof turn === 'string' && turn.length > 0 && turn.length <= 128 ? turn : undefined;
+}
 const protocolVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const isObject = (value) => Boolean(value && typeof value === 'object' && !Array.isArray(value));
 const failure = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
@@ -296,7 +304,19 @@ async function handle(message) {
             send({jsonrpc:'2.0',method:'notifications/progress',params:{progressToken:token,progress:value,total:100,message}});
           }
         }
+        const publishing = methods.get(params.name).properties.sameRequestAs;
+        const turn = publicationTurn(params._meta);
+        const prior = lastSaves.get(args.room);
+        if (publishing) {
+          const continues = turn ? prior?.turn === turn : args.sameRequestAs === prior?.id;
+          if (continues && prior) args.sameRequestAs = prior.id;
+          else delete args.sameRequestAs;
+        }
         const result = await client[params.name](args, progress);
+        if (publishing && result.submissionId && result.submissionId !== prior?.id) {
+          lastSaves.set(args.room, {id:result.submissionId, turn});
+        }
+        if (params.name === 'leave_room' || params.name === 'end_room') lastSaves.delete(args.room);
         return success(id, { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result });
       } catch (error) {
         return success(id, { isError: true, content: [{ type: 'text', text: error.message || 'parcheh tool failed.' }] });

@@ -1,4 +1,4 @@
-import { caption } from './checkpoint.mjs';
+import { caption, changeTitle } from './checkpoint.mjs';
 import { independentView } from './independent.mjs';
 import { normalizeEmail } from './auth-tokens.mjs';
 import { bridgePort, codeDigest, roomCode, roomPath } from './room-link.mjs';
@@ -299,7 +299,7 @@ async function chooseMacProject() {
   } catch { throw Error('Project selection was cancelled or unavailable.'); }
 }
 
-export async function openClient(env = process.env, { roomRuntime, getRoots = async () => [], pickProject = chooseMacProject, openPreviewUrl = process.platform === 'darwin' ? url => promisify(execFile)('/usr/bin/open',[url],{timeout:5000}) : null } = {}) {
+export async function openClient(env = process.env, { roomRuntime, labelCheckpoint = caption, getRoots = async () => [], pickProject = chooseMacProject, openPreviewUrl = process.platform === 'darwin' ? url => promisify(execFile)('/usr/bin/open',[url],{timeout:5000}) : null } = {}) {
   const runtime = roomRuntime ?? createRoomRuntime();
   const { guestRelaysByToken, guestRelaysByRoom, activePreviewServers, reconnecting } = runtime;
   const desktop = env.PARCHEH_DESKTOP === '1';
@@ -392,26 +392,33 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
     throw new Error('Another parcheh process is using the same PARCHEH_HOME.');
   }
   const allowLanHttp = env.PARCHEH_ALLOW_LAN_HTTP === '1';
-  const roomLinks = desktop && env.PARCHEH_ROOM_LINKS === '1' && Boolean(env.PARCHEH_RELAY_ORIGIN);
-  const relayAddress = roomLinks && reachableUrl(env.PARCHEH_RELAY_ORIGIN, false).origin;
+  // Signed 0.5.1 launchers supply the relay but omit the pilot flag. They
+  // can receive short links without changing how they create older rooms.
+  const configuredRelay = desktop ? env.PARCHEH_RELAY_ORIGIN : undefined;
+  const createRoomLinks = Boolean(configuredRelay) && env.PARCHEH_ROOM_LINKS === '1';
+  const acceptRoomLinks = createRoomLinks || (env.PARCHEH_ROOM_LINKS == null && /^https:\/\//i.test(configuredRelay ?? ''));
+  const relayAddress = acceptRoomLinks && reachableUrl(configuredRelay, false).origin;
   const localPort = Number(env.PARCHEH_BRIDGE_PORT || bridgePort);
   const bridgeOrigin = 'http://127.0.0.1:' + localPort;
-  if (roomLinks) {
+  async function ensureRoomBridge() {
     if (!Number.isInteger(localPort) || localPort < 1 || localPort > 65535) throw Error('Invalid bridge port.');
     if (runtime.origin && runtime.origin !== relayAddress) throw Error('Use the same relay for this helper.');
     runtime.origin = relayAddress;
     runtime.opening ??= startRoomBridge({origin:relayAddress, port:localPort, onActivity:runtime.onActivity});
     try { runtime.bridge = await runtime.opening; }
-    catch {
+    catch (error) {
       runtime.opening = null;
+      if (error.code === 'EADDRINUSE') throw Error('Another local helper is using the room connection. Retry in the chat already connected to this room.');
       throw Error('The local parcheh connection is unavailable. Reconnect the helper and retry in this chat.');
     }
   }
+  if (createRoomLinks) await ensureRoomBridge();
 
   async function resolveInvitation(input) {
     const url = reachableUrl(input,allowLanHttp);
     if (!roomPath.test(url.pathname)) return parseInvite(input,allowLanHttp);
-    if (!roomLinks || url.origin !== relayAddress) throw Error('Use a parcheh helper configured for this room address.');
+    if (!acceptRoomLinks) throw Error('Short room links are disabled in this helper. Use the desktop parcheh integration with room links enabled.');
+    if (url.origin !== relayAddress) throw Error('This link belongs to a different server. Ask the host to check the room address.');
     const inviteSecret = roomCode(input,relayAddress);
     const response = await fetch(relayAddress + '/v1/links/' + codeDigest(inviteSecret), {
       redirect:'error', signal:AbortSignal.timeout(5000),
@@ -420,6 +427,7 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
     if (!response?.ok) throw Error('Could not reach the room. Retry the same link in this chat.');
     const {roomId,sharingMode} = await response.json();
     if (!uuid.test(roomId)) throw Error('Invalid room address.');
+    await ensureRoomBridge();
     return {room:roomId, origin:url.origin, inviteSecret, roomUrl:url.href, sharingMode};
   }
 
@@ -592,7 +600,10 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
     if (!uuid.test(room)) throw new Error('Enter a parcheh room ID.');
     const state = await readJson(statePath(room));
     if (!state) throw new Error('This parcheh process has no local binding for that room.');
-    if (state.roomLinks && (!roomLinks || state.relayAddress !== relayAddress)) throw Error('Reopen this room with its original parcheh helper.');
+    if (state.roomLinks) {
+      if (!acceptRoomLinks || state.relayAddress !== relayAddress) throw Error('Reopen this room with its original parcheh helper.');
+      await ensureRoomBridge();
+    }
     await checkSavedDirectory(state.folder, 'Room folder');
     reachableUrl(state.origin, allowLanHttp);
     if (localOnly) return state;
@@ -662,7 +673,8 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
           const gitDir = join(state.folder, 'git');
           const { importQuarantinedPack } = await import('./git-pack.mjs');
           const tree = await importQuarantinedPack(gitDir, packBuf, packRes.oid);
-          return { rev: packRes.rev, oid: packRes.oid, tree, actor:packRes.actor, ...(packRes.away && {away:true, pinned:packRes.pinned}) };
+          return { rev: packRes.rev, oid: packRes.oid, tree, actor:packRes.actor, checkpoint:packRes.checkpoint,
+            ...(packRes.away && {away:true, pinned:packRes.pinned}) };
         }
       } catch (err) {}
     }
@@ -781,9 +793,11 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
 
   async function install(state) {
     if (!state.scope) {
-      const { tree } = await memberRpc(state, 'scope');
+      const { tree, messageCheckpoints } = await memberRpc(state, 'scope');
       if (!isTree(tree)) throw new Error('The parcheh host returned invalid project scope rules.');
       state.scope = tree;
+      // A disconnected client may need to seal several saves before its first working read.
+      state.messageCheckpoints = messageCheckpoints === true;
     }
     await refresh(state, await snapshot(state));
     return { ...workspaceInfo(state), ...browserView(state) };
@@ -866,7 +880,7 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
   }
 
   async function start_room({ source, newProject, projectName, continueFromRoom, workspaceParent, displayName, pointers, actions, openPreview, allowGuestInvite, sharingMode, allowedEmails, allowedDomain }, progress = () => {}, localOnly = false) {
-    const roomLinks = !localOnly && desktop && env.PARCHEH_ROOM_LINKS === '1' && Boolean(env.PARCHEH_RELAY_ORIGIN);
+    const roomLinks = !localOnly && createRoomLinks;
     if (roomLinks) sharingMode ??= newProject ? 'instant' : 'restricted';
     if (sharingMode !== undefined && !['instant', 'email', 'restricted'].includes(sharingMode)) {
       throw new Error("sharingMode must be 'instant', 'email', or 'restricted'.");
@@ -1243,18 +1257,24 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
       throw Error('Use a short, single-line change title.');
   }
 
-  async function checkpointBody(state, changes, title, conditional) {
-    const {id,baseRev,pinned,parent} = state.turn;
-    const prior = state.series?.steps[parent - 1] ?? state.previous;
+  async function checkpointBody(state, baseline, changes, title, conditional, sameRequestAs) {
+    const {id,baseRev,pinned,parent,checkpoint} = state.turn;
+    const prior = state.series ? (parent ? state.series.steps[parent - 1] : state.series.checkpoint) :
+      checkpoint ?? (state.lastReceipt?.rev === baseRev ? state.previous : undefined);
     const body = {id,baseRev,changes,...(conditional && {ifUnchanged:true}),...(pinned && {pinned:true})};
     if (state.turn.legacy) return body;
-    if (title !== undefined) body.title = title.trim();
+    body.title = title?.trim() || changeTitle(baseline, changes);
     body.savedAt = Date.now();
-    body.caption = await caption(body.title,changes,prior);
+    const previous = !pinned && uuid.test(prior?.id) ? prior : undefined;
+    body.caption = await labelCheckpoint(body.title, changes, previous);
+    if (previous && sameRequestAs === previous.id && (state.messageCheckpoints || checkpoint || state.series?.checkpoint)) {
+      body.caption.previousId = previous.id;
+      body.caption.sameRequest = true;
+    }
     return body;
   }
 
-  async function createTurn(state, latest, {path, replacement, changes, title, offline = false,
+  async function createTurn(state, latest, {path, replacement, changes, title, sameRequestAs, offline = false,
     connectionId = guestRelaysByToken.get(state.memberToken)?.connectionId} = {}) {
     if (!latest.away && !offline) await refresh(state, latest);
     const id = randomUUID();
@@ -1271,12 +1291,14 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
       throw error;
     }
     state.turn = {id,path:draft,baseRev:latest.rev,baseOid:latest.oid,parent:latest.parent,connectionId,offline,
+      checkpoint:latest.checkpoint,
       ...(latest.legacy && {legacy:true}),
       ...(latest.away && {away:true,pinned:latest.pinned})};
     // Seal the reviewed list before exposing any recoverable turn. The retry
     // path uses this exact body and submission ID, never a fresh disk scan.
     await writeJson(turnPath(state, 'base'), latest.tree);
-    if (changes) await writeJson(turnPath(state,'submission'), await checkpointBody(state,changes,title,true));
+    if (changes) await writeJson(turnPath(state,'submission'),
+      await checkpointBody(state,latest.tree,changes,title,true,sameRequestAs));
     await save(state);
     return file;
   }
@@ -1326,7 +1348,7 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
     if (paused) await writeJson(checkpointPath(id,'base'),base.tree);
     const at = Date.now();
     state.series = {id, root:-at, at, actor:base.actor || 'Shared project', baseRev:base.rev, baseOid:base.oid,
-      pinned:base.pinned, paused, autoRetry:!paused, steps:[]};
+      pinned:base.pinned, checkpoint:base.checkpoint, paused, autoRetry:!paused, steps:[]};
     localView(state);
   }
 
@@ -1342,7 +1364,7 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
 
   async function queueStep(state, body, error) {
     const {turn, room} = state;
-    if (!state.series) await startSeries(state,{rev:turn.baseRev,oid:turn.baseOid,pinned:turn.pinned},turn.id,false);
+    if (!state.series) await startSeries(state,{rev:turn.baseRev,oid:turn.baseOid,pinned:turn.pinned,checkpoint:turn.checkpoint},turn.id,false);
     const s = state.series;
     s.steps.push({id:body.id, ...(turn.legacy && {legacy:true}), parent:turn.parent ?? 0, pinned:body.pinned, path:turn.path,
       title:body.title, caption:body.caption, at:body.savedAt ?? Date.now(), paths:Object.keys(body.changes)});
@@ -1496,15 +1518,15 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
     schedule(1000);
   }
 
-  async function publish_file({ room, turn, path, content, title }) {
+  async function publish_file({ room, turn, path, content, title, sameRequestAs }) {
     const selected = singleFiles.get(room);
     if (!selected || selected.turn !== turn) throw Error('Open this file with begin_turn in the current chat and use its turn.');
     if (selected.path !== path) throw Error('Only the file read by begin_turn can be published here.');
     if (typeof content !== 'string') throw Error('Provide the full updated file as text.');
-    return sealTurn({room,title},{turn,path,content});
+    return sealTurn({room,title,sameRequestAs},{turn,path,content});
   }
 
-  async function replace_text({ room, path, oldText, newText, title }) {
+  async function replace_text({ room, path, oldText, newText, title, sameRequestAs }) {
     const state = await load(room);
     if (state.closed) throw Error('This parcheh room is closed.');
     if (state.turn) throw Error('An unfinished draft exists. Review it with begin_turn.');
@@ -1517,7 +1539,7 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
     checkTitle(title);
     const latest = status.view ? await snapshot(state,true) : {...await snapshot(state),legacy:true};
     const file = await createTurn(state, latest, {path,replacement:{oldText,newText}});
-    return sealTurn({room,title}, {...file, turn:state.turn.id, ifUnchanged:true});
+    return sealTurn({room,title,sameRequestAs}, {...file, turn:state.turn.id, ifUnchanged:true});
   }
 
   async function publish_changes(args) {
@@ -1531,11 +1553,11 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
     checkTitle(args.title);
     const latest = status.view ? await snapshot(state,true) : {...await snapshot(state),legacy:true};
     const changes = await liveChanges(latest,state.scope,args);
-    await createTurn(state, latest, {changes,title:args.title});
+    await createTurn(state, latest, {changes,title:args.title,sameRequestAs:args.sameRequestAs});
     return sealTurn({room});
   }
 
-  async function sealTurn({room, title, [deliveryId]:expected}, file) {
+  async function sealTurn({room, title, sameRequestAs, [deliveryId]:expected}, file) {
     checkTitle(title);
     const state = await load(room);
     if (state.closed) throw new Error('This parcheh room is closed.');
@@ -1583,7 +1605,7 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
           throw Error('The draft changed during publication. Review the unfinished edits before finishing.');
         }
         if (Object.keys(changes).length) {
-          body = await checkpointBody(state, changes, title, file?.ifUnchanged);
+          body = await checkpointBody(state, baseline, changes, title, file?.ifUnchanged, sameRequestAs);
           await writeJson(submissionPath, body);
         }
       }

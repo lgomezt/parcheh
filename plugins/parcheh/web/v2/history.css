@@ -183,6 +183,9 @@ em {
 }
 .moving #orb {
   cursor: grabbing;
+}
+.moving #orb,
+#orb.settling {
   background: #e9f2fb;
   backdrop-filter: none;
 }
@@ -400,6 +403,39 @@ em {
 }
 .rowTitle svg {
   color: #617889;
+}
+.rowTitle > svg {
+  flex-shrink: 0;
+  margin-left: auto;
+}
+.versionBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  padding: 3px 7px;
+  border-radius: 12px;
+  background: #32688c16;
+  color: #245777;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0;
+  line-height: 1.2;
+}
+.versionBadge svg {
+  fill: currentColor;
+  color: inherit;
+}
+.earlier {
+  margin-top: 8px;
+  color: var(--blue);
+  font-size: 12px;
+}
+.earlier summary {
+  cursor: pointer;
+}
+.earlier .attempt {
+  justify-content: space-between;
 }
 .by {
   font-size: 12px;

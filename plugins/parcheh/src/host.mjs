@@ -801,9 +801,9 @@ async function serveHost(options, lock, continuation) {
         if(route==='snapshot' || route==='working') {
           const view=route==='working' ? versions.selected(member.id) : current;
           holdResponse(res,view===current ? currentBytes : snapshotBytes(view));
-          return json({rev:view.rev,oid:view.oid,tree:view.tree,...(view!==current && versions.describe(member.id)),...(route==='working' && {actor:versions.author(view.rev)}),...publicAddressFields()});
+          return json({rev:view.rev,oid:view.oid,tree:view.tree,...(view!==current && versions.describe(member.id)),...(route==='working' && versions.working(view.rev)),...publicAddressFields()});
         }
-        if(route==='scope') return json({tree:scopeRules});
+        if(route==='scope') return json({tree:scopeRules,messageCheckpoints:true});
         if(route==='history') {
           const entries=(await history.log()).filter(r=>r.rev>=floor);
           if (scopeBaseline) entries[0]={rev:floor,oid:scopeBaseline.oid,actor:entries[0].actor,
@@ -995,7 +995,7 @@ async function serveHost(options, lock, continuation) {
           });
           return res.end(packBuf);
         }
-        return json({ ...publicAddressFields(), ...location, ...(msg.working && {actor:versions.author(requested.rev)}), rev: requested.rev, oid: requested.oid, packBase64: packBuf.toString('base64') });
+        return json({ ...publicAddressFields(), ...location, ...(msg.working && versions.working(requested.rev)), rev: requested.rev, oid: requested.oid, packBase64: packBuf.toString('base64') });
       }
       if(req.method==='POST' && route==='submit'){
         const length=Number(req.headers['content-length'] ?? MAX_SUBMIT_BYTES);
@@ -1006,10 +1006,11 @@ async function serveHost(options, lock, continuation) {
           if(msg.ifUnchanged!==undefined && msg.ifUnchanged!==true) throw fail(400,'Invalid submission condition.');
           if (msg.caption !== undefined) {
             const c = msg.caption;
-            fields(c,['summary','model'],['related','previousId']);
+            fields(c,['summary','model'],['related','previousId','sameRequest']);
             if (!['local-rules','on-device'].includes(c.model) || typeof c.summary !== 'string' ||
               c.summary.length > 140 || /[\x00-\x1f\x7f]/.test(c.summary) ||
               (c.related !== undefined && typeof c.related !== 'boolean') ||
+              (c.sameRequest !== undefined && (c.sameRequest !== true || !c.previousId)) ||
               (c.previousId !== undefined && (typeof c.previousId !== 'string' || !uuid.test(c.previousId)))) throw fail(400,'Invalid description.');
           }
           if (msg.savedAt !== undefined && (!Number.isSafeInteger(msg.savedAt) || msg.savedAt < 1 || msg.savedAt > 8640000000000000)) throw fail(400,'Invalid checkpoint time.');
