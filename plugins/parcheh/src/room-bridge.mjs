@@ -1,13 +1,13 @@
 import http from 'node:http';
+import {localOrigin,secureListener} from './loopback-https.mjs';
 import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { roomCode } from './room-link.mjs';
+import { roomCode, securePort } from './room-link.mjs';
 
 // This listener lives on the participant's Mac. The relay page may embed it,
 // but cannot read the response, the preview credential, or the local files.
-export async function startRoomBridge({origin, port, onActivity}) {
+export async function startRoomBridge({origin, port, home, onActivity}) {
   const started = Date.now();
-  const local = 'http://127.0.0.1:' + port;
   const rooms = new Map();
   const waiting = new Map();
   const departed = new Map();
@@ -18,9 +18,10 @@ export async function startRoomBridge({origin, port, onActivity}) {
     res.setHeader('cache-control','no-store');
     res.setHeader('referrer-policy','no-referrer');
     res.setHeader('x-content-type-options','nosniff');
-    if ('http://' + req.headers.host !== local) return fail(403);
+    const local=localOrigin(req.socket);
+    if (req.headers.host !== new URL(local).host) return fail(403);
     if (req.method === 'GET' && req.url === '/bridge') {
-      res.setHeader('content-security-policy', "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; frame-src http://127.0.0.1:*; base-uri 'none'; frame-ancestors " + origin);
+      res.setHeader('content-security-policy', "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; frame-src " + (req.socket.encrypted ? 'https' : 'http') + "://127.0.0.1:*; base-uri 'none'; frame-ancestors " + origin);
       res.writeHead(200, {'content-type':'text/html; charset=utf-8'});
       return res.end(`<!doctype html><meta name="parent" content="${origin}"><style>body{margin:0}iframe{position:fixed;inset:0;width:100%;height:100%;border:0}</style><script type="module" src="/bridge.js"></script>`);
     }
@@ -63,15 +64,18 @@ export async function startRoomBridge({origin, port, onActivity}) {
         view.deadline = 0;
       }
       if (view?.key !== key) return fail(204);
+      if(req.socket.encrypted && !view.secureOrigin)return fail(503);
       onActivity();
       res.writeHead(200,{'content-type':'application/json'});
-      res.end(JSON.stringify(view.settings));
+      res.end(JSON.stringify(req.socket.encrypted ? {...view.settings,origin:view.secureOrigin} : view.settings));
     } catch { return fail(400); }
   });
   await new Promise((resolve,reject) => {
     server.once('error',reject);
     server.listen(port,'127.0.0.1',resolve);
   });
+
+  await secureListener(home,server,securePort(port));
 
   function status(room) {
     const view = rooms.get(room);
@@ -86,6 +90,7 @@ export async function startRoomBridge({origin, port, onActivity}) {
     const preview = new URL(browserUrl);
     if (preview.hostname !== '127.0.0.1' || preview.protocol !== 'http:') throw Error('Local preview required.');
     view.code = roomUrl && roomCode(roomUrl,origin);
+    view.secureOrigin = /^https:\/\/127\.0\.0\.1:\d{1,5}$/.test(state.securePreview) ? state.securePreview : null;
     view.settings = {origin:preview.origin, token:preview.hash.slice(1), app:localAppUrl || null};
     rooms.set(room,view);
   }

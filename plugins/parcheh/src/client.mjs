@@ -1,3 +1,5 @@
+import { instrumentTrial } from './trial-events.mjs';
+import { validateBrief } from './brief.mjs';
 import { caption, changeTitle } from './checkpoint.mjs';
 import { independentView } from './independent.mjs';
 import { normalizeEmail } from './auth-tokens.mjs';
@@ -139,6 +141,9 @@ export function createRoomRuntime(onActivity = () => {}) {
       guestRelaysByToken.clear();
       guestRelaysByRoom.clear();
       activePreviewServers.clear();
+      // A revision already importing a pack can still write its local snapshot.
+      // Let owners of this runtime wait for it before reusing or removing home.
+      return Promise.allSettled([...updates.values()].map(update => update.done));
     },
   };
   return runtime;
@@ -392,32 +397,33 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
     throw new Error('Another parcheh process is using the same PARCHEH_HOME.');
   }
   const allowLanHttp = env.PARCHEH_ALLOW_LAN_HTTP === '1';
-  // Signed 0.5.1 launchers supply the relay but omit the pilot flag. They
-  // can receive short links without changing how they create older rooms.
-  const configuredRelay = desktop ? env.PARCHEH_RELAY_ORIGIN : undefined;
-  const createRoomLinks = Boolean(configuredRelay) && env.PARCHEH_ROOM_LINKS === '1';
-  const acceptRoomLinks = createRoomLinks || (env.PARCHEH_ROOM_LINKS == null && /^https:\/\//i.test(configuredRelay ?? ''));
-  const relayAddress = acceptRoomLinks && reachableUrl(configuredRelay, false).origin;
+  // Existing launchers have no flag. New HTTPS rooms must also work after a runtime update.
+  const useRoomLinks = desktop && Boolean(env.PARCHEH_RELAY_ORIGIN) &&
+    (env.PARCHEH_ROOM_LINKS ?? (/^https:\/\//i.test(env.PARCHEH_RELAY_ORIGIN) ? '1' : '0')) === '1';
+  const relayAddress = useRoomLinks && reachableUrl(env.PARCHEH_RELAY_ORIGIN, false).origin;
   const localPort = Number(env.PARCHEH_BRIDGE_PORT || bridgePort);
   const bridgeOrigin = 'http://127.0.0.1:' + localPort;
-  async function ensureRoomBridge() {
+  async function ensureRoomBridge({preload = false} = {}) {
     if (!Number.isInteger(localPort) || localPort < 1 || localPort > 65535) throw Error('Invalid bridge port.');
     if (runtime.origin && runtime.origin !== relayAddress) throw Error('Use the same relay for this helper.');
     runtime.origin = relayAddress;
-    runtime.opening ??= startRoomBridge({origin:relayAddress, port:localPort, onActivity:runtime.onActivity});
+    runtime.opening ??= startRoomBridge({origin:relayAddress, port:localPort, home, onActivity:runtime.onActivity});
     try { runtime.bridge = await runtime.opening; }
     catch (error) {
       runtime.opening = null;
+      // An occupied port must not prevent the MCP client from starting.
+      // Retry before creating a room, joining it or loading its private view.
+      if (preload && error.code === 'EADDRINUSE') return;
       if (error.code === 'EADDRINUSE') throw Error('Another local helper is using the room connection. Retry in the chat already connected to this room.');
       throw Error('The local parcheh connection is unavailable. Reconnect the helper and retry in this chat.');
     }
   }
-  if (createRoomLinks) await ensureRoomBridge();
+  if (useRoomLinks) await ensureRoomBridge({preload:true});
 
   async function resolveInvitation(input) {
     const url = reachableUrl(input,allowLanHttp);
     if (!roomPath.test(url.pathname)) return parseInvite(input,allowLanHttp);
-    if (!acceptRoomLinks) throw Error('Short room links are disabled in this helper. Use the desktop parcheh integration with room links enabled.');
+    if (!useRoomLinks) throw Error('Short room links are disabled in this helper. Use the desktop parcheh integration with room links enabled.');
     if (url.origin !== relayAddress) throw Error('This link belongs to a different server. Ask the host to check the room address.');
     const inviteSecret = roomCode(input,relayAddress);
     const response = await fetch(relayAddress + '/v1/links/' + codeDigest(inviteSecret), {
@@ -460,16 +466,17 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
       const key = `${home}:${state.room}`;
       let preview = activePreviewServers.get(key);
       if (!preview) {
-        preview = await startLocalPreviewServer({
+        preview = await startLocalPreviewServer({home,
           roomId:state.room, independent:()=>runtime.localViews.get(state.room), onActivity:runtime.onActivity,
           embed:state.roomLinks && {outer:relayAddress,bridge:bridgeOrigin},
           guestRelay:{rpc:async()=>{throw Object.assign(Error('Local session ended.'),{status:410});}},
         });
         activePreviewServers.set(key,preview);
       }
+      Object.defineProperty(state,'privateSecurePreview',{value:preview.securePreview,configurable:true});
       Object.defineProperty(state,'privatePreview',{value:preview.browserUrl,configurable:true});
     }
-    if (state.roomLinks) runtime.bridge.update({...state,browserUrl:state.privatePreview ?? state.browserUrl});
+    if (state.roomLinks) runtime.bridge.update({...state,browserUrl:state.privatePreview ?? state.browserUrl,securePreview:state.privatePreview ? state.privateSecurePreview : state.securePreview});
   }
 
   async function bindPreview(state) {
@@ -477,7 +484,7 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
     let preview = activePreviewServers.get(key);
     if (!preview) {
       let retryAfter = 0, failures = 0;
-      preview = await startLocalPreviewServer({
+      preview = await startLocalPreviewServer({home,
         roomId: state.room,
         hostBrowserToken: state.hostBrowserToken,
         getTree: () => readJson(liveTreePath(state)),
@@ -502,6 +509,7 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
       activePreviewServers.set(key, preview);
     }
     state.browserUrl = preview.browserUrl;
+    state.securePreview = preview.securePreview;
   }
 
   function queueRevision(key, room, message) {
@@ -601,7 +609,7 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
     const state = await readJson(statePath(room));
     if (!state) throw new Error('This parcheh process has no local binding for that room.');
     if (state.roomLinks) {
-      if (!acceptRoomLinks || state.relayAddress !== relayAddress) throw Error('Reopen this room with its original parcheh helper.');
+      if (!useRoomLinks || state.relayAddress !== relayAddress) throw Error('Reopen this room with its original parcheh helper.');
       await ensureRoomBridge();
     }
     await checkSavedDirectory(state.folder, 'Room folder');
@@ -673,7 +681,7 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
           const gitDir = join(state.folder, 'git');
           const { importQuarantinedPack } = await import('./git-pack.mjs');
           const tree = await importQuarantinedPack(gitDir, packBuf, packRes.oid);
-          return { rev: packRes.rev, oid: packRes.oid, tree, actor:packRes.actor, checkpoint:packRes.checkpoint,
+          return { rev: packRes.rev, oid: packRes.oid, tree, actor:packRes.actor, checkpoint:packRes.checkpoint, brief:packRes.brief,
             ...(packRes.away && {away:true, pinned:packRes.pinned}) };
         }
       } catch (err) {}
@@ -880,8 +888,11 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
   }
 
   async function start_room({ source, newProject, projectName, continueFromRoom, workspaceParent, displayName, pointers, actions, openPreview, allowGuestInvite, sharingMode, allowedEmails, allowedDomain }, progress = () => {}, localOnly = false) {
-    const roomLinks = !localOnly && createRoomLinks;
-    if (roomLinks) sharingMode ??= newProject ? 'instant' : 'restricted';
+    const roomLinks = !localOnly && useRoomLinks;
+    if (roomLinks) {
+      await ensureRoomBridge();
+      sharingMode ??= newProject ? 'instant' : 'restricted';
+    }
     if (sharingMode !== undefined && !['instant', 'email', 'restricted'].includes(sharingMode)) {
       throw new Error("sharingMode must be 'instant', 'email', or 'restricted'.");
     }
@@ -971,7 +982,7 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
       else parseInvite(host.inviteUrl, allowLanHttp);
       const origin = reachableUrl(host.localBaseUrl ?? host.baseUrl, allowLanHttp).origin;
       const state = { ...binding(host.roomId, origin, host, allowLanHttp, host.baseUrl), host: true,
-        name:host.name || name, ...(localOnly && {localOnly:true}), ...(roomLinks && {roomLinks, relayAddress, roomUrl:host.inviteUrl}) };
+        name:host.name || name, ...(localOnly && {localOnly:true}), ...(roomLinks && {roomLinks, relayAddress, roomUrl:host.inviteUrl, securePreview:host.securePreview}) };
       const { sharing } = await browserSettings(state, { pointers, actions }, true);
       state.folder = await mkdtemp(join(parent, '.parcheh-room-' + state.room + '-'));
       progress(60, 'Room created');
@@ -1257,12 +1268,16 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
       throw Error('Use a short, single-line change title.');
   }
 
-  async function checkpointBody(state, baseline, changes, title, conditional, sameRequestAs) {
+  async function checkpointBody(state, baseline, changes, title, conditional, {sameRequestAs,brief,reviewedDecision}={}) {
+    validateBrief(brief);
+    if ((brief || reviewedDecision) && state.turn.legacy) throw Error('Update the host before sharing a project brief.');
     const {id,baseRev,pinned,parent,checkpoint} = state.turn;
     const prior = state.series ? (parent ? state.series.steps[parent - 1] : state.series.checkpoint) :
       checkpoint ?? (state.lastReceipt?.rev === baseRev ? state.previous : undefined);
     const body = {id,baseRev,changes,...(conditional && {ifUnchanged:true}),...(pinned && {pinned:true})};
     if (state.turn.legacy) return body;
+    if (brief) body.brief = brief;
+    if (reviewedDecision!==undefined) body.reviewedDecision = reviewedDecision;
     body.title = title?.trim() || changeTitle(baseline, changes);
     body.savedAt = Date.now();
     const previous = !pinned && uuid.test(prior?.id) ? prior : undefined;
@@ -1274,7 +1289,7 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
     return body;
   }
 
-  async function createTurn(state, latest, {path, replacement, changes, title, sameRequestAs, offline = false,
+  async function createTurn(state, latest, {path, replacement, changes, title, publication, offline = false,
     connectionId = guestRelaysByToken.get(state.memberToken)?.connectionId} = {}) {
     if (!latest.away && !offline) await refresh(state, latest);
     const id = randomUUID();
@@ -1298,7 +1313,7 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
     // path uses this exact body and submission ID, never a fresh disk scan.
     await writeJson(turnPath(state, 'base'), latest.tree);
     if (changes) await writeJson(turnPath(state,'submission'),
-      await checkpointBody(state,latest.tree,changes,title,true,sameRequestAs));
+      await checkpointBody(state,latest.tree,changes,title,true,publication));
     await save(state);
     return file;
   }
@@ -1308,8 +1323,25 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
     if (state.closed) throw new Error('This parcheh room is closed.');
     if (freshOnly && state.turn) throw Error('An unfinished draft exists. Review it with begin_turn.');
     if (!state.accepted) await install(state);
+    const series=state.series;
+    // Only a definitive rejection can reopen an offline checkpoint. A lost
+    // receipt must always retry the identical body. Never collapse a series.
+    if (series?.needsReview && series.steps.length===1 && !state.turn && !freshOnly) {
+      const [step]=series.steps;
+      await memberRpc(state,'status'); // reauthorize before returning a shared brief
+      await checkSavedDirectory(step.path,'Draft workspace');
+      const sealed=await readChange(step.id);
+      if (step.receipt || sealed?.id!==step.id) throw Error('Check the saved checkpoint before reviewing it.');
+      state.turn={id:step.id,path:step.path,baseRev:series.baseRev,baseOid:series.baseOid,
+        pinned:step.pinned,offline:false};
+      delete state.series;
+      await save(state);
+      await rm(checkpointPath(step.id,'submission'),{force:true});
+      if (step.id!==series.id) await rm(checkpointPath(series.id,'base'),{force:true});
+      restoreLiveView(state);
+    }
     if (state.series?.error) throw Error(state.series.error);
-    let opened;
+    let opened, brief;
     if (!state.turn) {
       let latest, offline = false;
       const connectionId = guestRelaysByToken.get(state.memberToken)?.connectionId;
@@ -1329,13 +1361,18 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
         offline = true;
       }
       opened = await createTurn(state, latest, {path,offline,connectionId});
+      brief = latest.brief;
+    } else if (!state.series) {
+      brief = await memberRpc(state,'status').then(s=>s.brief).catch(error=>{
+        if (!unavailable(error)) throw error;
+      });
     }
     await checkSavedDirectory(state.turn.path, 'Draft workspace');
     const { id: turn, path: workspace, baseRev, baseOid } = state.turn;
     const submission = await readJson(turnPath(state, 'submission'));
     if (submission) throw new Error('Finish the saved change before editing its files.');
     if (!state.turn.offline && !state.series) await signalEditing(state, true);
-    const result = { room, turn, workspace, baseRev, baseOid, ...(state.turn.offline && {offline:true}),
+    const result = { room, turn, workspace, baseRev, baseOid, ...(brief && {brief}), ...(state.turn.offline && {offline:true}),
       ...((state.localOnly || state.series?.paused) && {independent:true}), ...(state.turn.away && {separate:true}) };
     if (path !== undefined) {
       result.file = opened ?? await draftFiles(workspace,state.scope,'read',{path});
@@ -1358,7 +1395,7 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
     return {room:state.room, outcome:s.paused ? 'local' : 'pending',
       pendingCount:pending.length, submissionId:pending.at(-1)?.id,
       autoRetry:!state.closed && s.autoRetry, independent:s.paused,
-      ...(s.error && {deliveryError:s.error}),
+      ...(s.error && {deliveryError:s.error}), ...(s.needsReview && {needsReview:true}),
       message:s.error || (s.paused ? 'Saved on this computer.' : 'Saved here. Finished edits will sync when the room reconnects.')};
   }
 
@@ -1401,6 +1438,16 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
     } catch { /* Preserve unrecognized or changed copies. */ }
   }
 
+  function restoreLiveView(state) {
+    localView(state);
+    if (state.transport !== 'relay') {
+      const key = `${home}:${state.room}`;
+      activePreviewServers.get(key)?.close();
+      activePreviewServers.delete(key);
+      if (state.roomLinks) runtime.bridge.update(state);
+    }
+  }
+
   async function deliver(state) {
     const {series:s,room} = state;
     if (!s || s.paused || state.closed) return;
@@ -1416,6 +1463,10 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
       }
       try {
         const result = await memberRpc(state,'submit',request);
+        if (result.outcome === 'review') {
+          s.needsReview = true;
+          throw Error(result.message);
+        }
         if (result.outcome === 'stale') throw Error('The file changed. Your saved work is still on this computer.');
         step.receipt = acceptedReceipt(result,body);
         state.lastReceipt = step.receipt;
@@ -1440,13 +1491,7 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
     } else {
       delete state.series;
       await save(state);
-      localView(state);
-      if (state.transport !== 'relay') {
-        const key = `${home}:${room}`;
-        activePreviewServers.get(key)?.close();
-        activePreviewServers.delete(key);
-        if (state.roomLinks) runtime.bridge.update(state);
-      }
+      restoreLiveView(state);
       for (const step of s.steps) {
         await releaseCheckpoint(state,step);
         await rm(checkpointPath(step.id,'submission'),{force:true}).catch(()=>{});
@@ -1518,15 +1563,15 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
     schedule(1000);
   }
 
-  async function publish_file({ room, turn, path, content, title, sameRequestAs }) {
+  async function publish_file({ room, turn, path, content, title, sameRequestAs, brief, reviewedDecision }) {
     const selected = singleFiles.get(room);
     if (!selected || selected.turn !== turn) throw Error('Open this file with begin_turn in the current chat and use its turn.');
     if (selected.path !== path) throw Error('Only the file read by begin_turn can be published here.');
     if (typeof content !== 'string') throw Error('Provide the full updated file as text.');
-    return sealTurn({room,title,sameRequestAs},{turn,path,content});
+    return sealTurn({room,title,sameRequestAs,brief,reviewedDecision},{turn,path,content});
   }
 
-  async function replace_text({ room, path, oldText, newText, title, sameRequestAs }) {
+  async function replace_text({ room, path, oldText, newText, title, sameRequestAs, brief, reviewedDecision }) {
     const state = await load(room);
     if (state.closed) throw Error('This parcheh room is closed.');
     if (state.turn) throw Error('An unfinished draft exists. Review it with begin_turn.');
@@ -1539,7 +1584,7 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
     checkTitle(title);
     const latest = status.view ? await snapshot(state,true) : {...await snapshot(state),legacy:true};
     const file = await createTurn(state, latest, {path,replacement:{oldText,newText}});
-    return sealTurn({room,title,sameRequestAs}, {...file, turn:state.turn.id, ifUnchanged:true});
+    return sealTurn({room,title,sameRequestAs,brief,reviewedDecision}, {...file, turn:state.turn.id, ifUnchanged:true});
   }
 
   async function publish_changes(args) {
@@ -1553,11 +1598,13 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
     checkTitle(args.title);
     const latest = status.view ? await snapshot(state,true) : {...await snapshot(state),legacy:true};
     const changes = await liveChanges(latest,state.scope,args);
-    await createTurn(state, latest, {changes,title:args.title,sameRequestAs:args.sameRequestAs});
+    validateBrief(args.brief);
+    if ((args.brief || args.reviewedDecision) && !status.brief) throw Error('Update the host before sharing a project brief.');
+    await createTurn(state, latest, {changes,title:args.title,publication:args});
     return sealTurn({room});
   }
 
-  async function sealTurn({room, title, sameRequestAs, [deliveryId]:expected}, file) {
+  async function sealTurn({room, title, sameRequestAs, brief, reviewedDecision, [deliveryId]:expected}, file) {
     checkTitle(title);
     const state = await load(room);
     if (state.closed) throw new Error('This parcheh room is closed.');
@@ -1605,7 +1652,7 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
           throw Error('The draft changed during publication. Review the unfinished edits before finishing.');
         }
         if (Object.keys(changes).length) {
-          body = await checkpointBody(state, baseline, changes, title, file?.ifUnchanged, sameRequestAs);
+          body = await checkpointBody(state, baseline, changes, title, file?.ifUnchanged, {sameRequestAs,brief,reviewedDecision});
           await writeJson(submissionPath, body);
         }
       }
@@ -1625,7 +1672,17 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
           const currentId = guestRelaysByToken.get(state.memberToken)?.connectionId;
           const recovered = !state.turn.legacy && (state.turn.offline || (state.turn.connectionId && state.turn.connectionId !== currentId));
           const result = await memberRpc(state, 'submit', recovered ? {...body, recovered:true} : body);
-          if (body.ifUnchanged && result.outcome === 'stale') {
+          if (result.outcome === 'review') {
+            // The host explicitly rejected this exact change. A reviewed draft
+            // can be edited again. Never unseal on an ambiguous network error.
+            if (!body.ifUnchanged) {
+              await rm(submissionPath,{force:true});
+              singleFiles.delete(room);
+              return {room,...result,draftPreserved:true};
+            }
+            submittedChanges = undefined;
+            receipt = result;
+          } else if (body.ifUnchanged && result.outcome === 'stale') {
             submittedChanges = undefined;
             receipt = {outcome:'stale',message:'The file changed. Nothing published. Review it with begin_turn.'};
           } else {
@@ -1699,6 +1756,7 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
       ...workspaceInfo(state),
       ...browserView(state, remote?.previewAvailable),
       connected: Boolean(remote),
+      ...(remote?.brief && {brief:remote.brief}),
       rememberedReads: Boolean(remote) && await remembered(state),
       liveEdits: !state.series && Boolean(remote?.conditionalSubmit) && await remembered(state,true),
       ...(state.roomLinks && {displayStatus:runtime.bridge.status(room), sharingMode:remote?.sharingMode}),
@@ -1801,7 +1859,7 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
       grants[liveKey] = status.conditionalSubmit === true;
     }
     await writeJson(readGrants(room), {...grants,[key]:enabled});
-    return {room,rememberedReads:enabled,liveEdits:grants[liveKey] === true && Boolean(status.conditionalSubmit),
+    return {room,rememberedReads:enabled,...(status?.brief && {brief:status.brief}),liveEdits:grants[liveKey] === true && Boolean(status.conditionalSubmit),
       scope:'accepted files and history for this app and membership'};
   }
 
@@ -1810,14 +1868,14 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
     if (!await remembered(state)) throw Error('Remembered reads are off for this app and room. Do not enable them without an explicit request.');
     // Always authorize against the current host. Never read the mutable working
     // directory, an unfinished draft or a stale copy after remote revocation.
-    if (state.series) throw Error('Working independently. Use room_history or begin_turn for local work.');
-    const liveEdits = await remembered(state,true);
+    if (state.series && !state.series.needsReview) throw Error('Working independently. Use room_history or begin_turn for local work.');
+    const liveEdits = !state.series && await remembered(state,true);
     if (path === undefined) return {...await historyFor(state),liveEdits};
-    const {tree,rev} = await snapshot(state,true);
+    const {tree,rev,brief} = await snapshot(state,true);
     const file = readSharedText(tree,path);
     const {checkIgnoredPaths} = await import('./project.mjs');
     await checkIgnoredPaths(tree,[[path]]);
-    return {room,rev,file,liveEdits};
+    return {room,rev,file,liveEdits,...(brief && {brief})};
   }
 
   async function room_history({ room }) {
@@ -1828,9 +1886,9 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
 
   async function historyFor(state) {
     const {room} = state;
-    const { entries } = await memberRpc(state, 'history');
+    const { entries, brief } = await memberRpc(state, 'history');
     return {
-      room,
+      room,...(brief && {brief}),
       entries: entries.map(({ rev, oid, actor, id, baseRev, paths, supersededPaths, title, at, line, parentRev, sourceRev, recovered, caption, savedAt }) =>
         ({ rev, oid, actor, id, baseRev, paths, supersededPaths, title, at, line, parentRev, sourceRev, recovered, caption, savedAt })),
     };
@@ -2044,7 +2102,7 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
     for (const {timer, stop} of editingTimers.values()) { clearInterval(timer); pending.push(stop()); }
     editingTimers.clear();
     await Promise.allSettled(pending);
-    if (!roomRuntime) runtime.close();
+    if (!roomRuntime) await runtime.close();
   }
 
   const api = { open_project, set_work_mode, preview_scope, start_room, join_room, leave_room, revoke_member, revoke_invite, new_invite, verify_email,
@@ -2096,12 +2154,17 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
             room:result.room, enabled:args.oneTimeVisit !== true, reviewChanges:args.reviewChanges,
           }, entryAccess);
           result.liveEdits = preference.liveEdits;
+          if (preference.brief) result.brief=preference.brief;
           result.rememberedReads = preference.rememberedReads;
         } catch {
           // Preserve successful admission. Do not claim that a failed save took effect.
           result.readPreferenceError = 'Could not confirm read access for later chats. Check room_status when connected.';
           delete result.rememberedReads;
         }
+      }
+      if (!result.brief && !result.independent) {
+        try { result.brief = (await memberRpc(await load(result.room),'status')).brief; }
+        catch { result.briefUnavailable = true; }
       }
       if (args.editPath === undefined) return result;
       try {
@@ -2112,5 +2175,6 @@ export async function openClient(env = process.env, { roomRuntime, labelCheckpoi
       }
     };
   }
+  if (env.PARCHEH_TRIAL_EVENTS==='1') instrumentTrial(api,home,readClient);
   return { ...api, close, deviceIdentity, home };
 }

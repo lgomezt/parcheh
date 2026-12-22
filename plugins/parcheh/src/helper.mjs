@@ -25,6 +25,7 @@ export function helperSocketPath(home) {
 export async function startHelperServer({
   home,
   env = process.env,
+  openPreviewUrl,
   idleMs = Number(env?.PARCHEH_HELPER_IDLE_MS || 15 * 60_000),
 } = {}) {
   const resolvedHome = resolve(home || env.PARCHEH_HOME || join(homedir(), '.parcheh'));
@@ -110,7 +111,7 @@ export async function startHelperServer({
         lastActivity = Date.now();
         try {
           if (!sessionClient) {
-            sessionClient = openClient({ ...env, ...msg.env, PARCHEH_HOME: resolvedHome }, { roomRuntime, getRoots: socketGetRoots })
+            sessionClient = openClient({ ...env, ...msg.env, PARCHEH_HOME: resolvedHome }, { roomRuntime, getRoots: socketGetRoots, openPreviewUrl })
               .catch(error => { sessionClient = null; throw error; });
           }
           function progress(value, message) {

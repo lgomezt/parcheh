@@ -10,6 +10,7 @@ import { roomVersions } from './versions.mjs';
 import { openCoordinator } from './coordinator.mjs';
 import { lockProject, prepareProject } from './project-continuity.mjs';
 import { createHistory, scanTree } from './project.mjs';
+import {localOrigin,previewEmbed,secureListener} from './loopback-https.mjs';
 import { brandedShell, embeddedShell, projectAsset, projectAssetBytes, projectAssetPolicy } from './project-assets.mjs';
 import { invalidDisplayName, normalizeDisplayName } from './display-name.mjs';
 import {
@@ -515,7 +516,9 @@ async function serveHost(options, lock, continuation) {
     res.setHeader('x-content-type-options','nosniff'); res.setHeader('x-frame-options','DENY');
     const json=(value,status=200)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(value));};
     try {
-      const origin=baseUrl && [baseUrl,localBaseUrl].find((address)=>new URL(address).host===req.headers.host);
+      const frame=previewEmbed(embed,req.socket);
+      const origin=req.socket.encrypted ? localOrigin(req.socket) :
+        baseUrl && [baseUrl,localBaseUrl].find((address)=>new URL(address).host===req.headers.host);
       if(!origin) throw fail(403,'Unknown host.');
       const url=new URL(req.url,'http://local');
       const path=url.pathname;
@@ -534,13 +537,13 @@ async function serveHost(options, lock, continuation) {
         res.removeHeader('x-frame-options');
         res.writeHead(200,{
           'content-type':file.type,
-          'content-security-policy':projectAssetPolicy(origin,prefix,embed),
+          'content-security-policy':projectAssetPolicy(origin,prefix,frame),
           'access-control-allow-origin':'*',
         });
         return res.end(projectAssetBytes(file));
       }
       if (embed && req.method === 'GET' && path === '/embed/' + roomId && req.headers['sec-fetch-dest'] === 'iframe') {
-        return await embeddedShell(res, brandedShell(shellPolicy,origin), embed);
+        return await embeddedShell(res, brandedShell(shellPolicy,origin), frame);
       }
       const isTopLevelShellNavigation = req.method === 'GET' &&
         (path === '/r/' + roomId || path === '/view/' + roomId) &&
@@ -549,7 +552,7 @@ async function serveHost(options, lock, continuation) {
       if (req.headers['sec-fetch-site'] === 'cross-site' && !isTopLevelShellNavigation) {
         throw fail(403, 'Cross-site request blocked.');
       }
-      if(req.headers.origin && ![baseUrl,localBaseUrl].includes(req.headers.origin)) throw fail(403,'Unknown origin.');
+      if(req.headers.origin && !(req.socket.encrypted ? [origin] : [baseUrl,localBaseUrl]).includes(req.headers.origin)) throw fail(403,'Unknown origin.');
       if(req.method==='GET') {
         if(path==='/r/'+roomId) return await asset(res,'join.html','text/html',shellPolicy + "; img-src 'self' blob:; font-src 'self'");
         if(inviteBrandAssets.has(path)) return await asset(res,path.slice(1),inviteBrandAssets.get(path),shellPolicy);
@@ -808,7 +811,7 @@ async function serveHost(options, lock, continuation) {
           const entries=(await history.log()).filter(r=>r.rev>=floor);
           if (scopeBaseline) entries[0]={rev:floor,oid:scopeBaseline.oid,actor:entries[0].actor,
             paths:Object.keys(scopeBaseline.tree),supersededPaths:[]};
-          return json({entries});
+          return json({entries,brief:versions.brief(versions.selected(member.id).rev)});
         }
         const settings=sharingByMember.get(grant.member.id);
         if(route==='invite') {
@@ -823,7 +826,7 @@ async function serveHost(options, lock, continuation) {
           return json(documentStore().read(doc.id,Number(cursor)));
         }
         if(route==='status') return json({
-          conditionalSubmit:true,
+          conditionalSubmit:true,brief:versions.brief(versions.selected(member.id).rev),
           ...publicAddressFields(), ...(roomLinks && {sharingMode:coordinator.sharingMode()}),
           roomId,rev:current.rev,oid:current.oid,view:versions.describe(member.id),members:coordinator.activeMembers(),previewAvailable:!!entryUrl(),
           browserMode:entryUrl() ? 'project' : 'source-only',sharing:settings.sharing,
@@ -1002,7 +1005,9 @@ async function serveHost(options, lock, continuation) {
         if(length>MAX_SUBMIT_BYTES) throw fail(413,'Message exceeds limit.');
         const release=reserveBulk(length);
         try {
-          const msg=await jsonBody(req,MAX_SUBMIT_BYTES); fields(msg,['id','baseRev','changes'],['ifUnchanged','pinned','title','recovered','caption','savedAt','followingPaths']);
+          const msg=await jsonBody(req,MAX_SUBMIT_BYTES); fields(msg,['id','baseRev','changes'],['ifUnchanged','pinned','title','recovered','caption','savedAt','followingPaths','brief','reviewedDecision']);
+          if (msg.reviewedDecision!==undefined && (!Number.isSafeInteger(msg.reviewedDecision) || msg.reviewedDecision<1))
+            throw fail(400,'Invalid decision revision.');
           if(msg.ifUnchanged!==undefined && msg.ifUnchanged!==true) throw fail(400,'Invalid submission condition.');
           if (msg.caption !== undefined) {
             const c = msg.caption;
@@ -1021,14 +1026,16 @@ async function serveHost(options, lock, continuation) {
           return await versions.ordered(async () => {
             let receipt;
             try {
-              receipt=await history.submit({...msg,author:member.name},{scopeRev, minimumRev:floor,
+              receipt=await history.submit({...msg,author:member.name},{owner:member.id===coordinator.getHostMemberId(),scopeRev, minimumRev:floor,
                 excluded:continuation?.excluded, originalRules:continuation?.originalRules});
             } catch (error) {
+              if (error.code==='BRIEF_REVIEW' || error.code==='INVALID_BRIEF')
+                return json({outcome:'review',message:error.message,brief:versions.brief(versions.selected(member.id).rev)});
               if(msg.ifUnchanged && error.code==='STALE_FILE') return json({outcome:'stale'});
               throw fail(409,'Submission rejected. Check the base, changed paths, title, and submission ID.');
             }
             await accepted(member,receipt,msg.id);
-            return json(receipt);
+            return json({...receipt,brief:versions.brief(versions.selected(member.id).rev)});
           });
         } finally {
           release();
@@ -1065,6 +1072,7 @@ async function serveHost(options, lock, continuation) {
     await new Promise(done=>server.close(done));
     throw error;
   }
+  const secure=embed ? await secureListener(continuityHome,server) : undefined;
   const owner=addMember(hostName);
   const pointerHeartbeat=setInterval(()=>publishPointers(true),1000);
   pointerHeartbeat.unref();
@@ -1075,6 +1083,7 @@ async function serveHost(options, lock, continuation) {
     clearTimeout(setupTimer);
     clearTimeout(expiryTimer);
     clearInterval(pointerHeartbeat);
+    secure?.close();
     relayTransport?.closeRelayRoom();
     server.close(async()=>{
       coordinator.close();
@@ -1088,5 +1097,5 @@ async function serveHost(options, lock, continuation) {
     server.closeAllConnections();
   });
   if (!published) setupTimer=setTimeout(close,120000).unref();
-  return {...owner,baseUrl,localBaseUrl,inviteUrl:inviteUrl(),close};
+  return {...owner,baseUrl,localBaseUrl,securePreview:secure?.origin,inviteUrl:inviteUrl(),close};
 }

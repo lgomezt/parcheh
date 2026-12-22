@@ -1,3 +1,4 @@
+import { projectBrief } from './brief.mjs';
 import { randomBytes } from 'node:crypto';
 
 const conflict = () => Object.assign(Error('Versions changed. Reopen Changes history.'), { status: 409 });
@@ -7,6 +8,8 @@ const conflict = () => Object.assign(Error('Versions changed. Reopen Changes his
 export async function roomVersions(history, floor, main) {
   let entries = await history.log();
   const locations = new Map();
+  // Most callers read Main repeatedly. Keep only the last derived summary.
+  let lastBrief;
   let queue = Promise.resolve();
   const selected = (id) => locations.get(id) ?? main();
   const known = (rev) => Number.isSafeInteger(rev) && rev >= floor && entries[rev - 1];
@@ -29,7 +32,11 @@ export async function roomVersions(history, floor, main) {
     working(rev) {
       const entry = known(rev);
       const checkpoint = rev > floor && entry?.id ? { id:entry.id, title:entry.title } : {};
-      return { actor:entry?.actor, checkpoint };
+      return { actor:entry?.actor, checkpoint, brief:this.brief(rev) };
+    },
+    brief(rev) {
+      if (lastBrief?.rev!==rev) lastBrief=projectBrief(entries,rev,floor);
+      return lastBrief;
     },
     ordered(fn) {
       const result = queue.then(fn);
@@ -101,7 +108,10 @@ export async function roomVersions(history, floor, main) {
         sourceRev === mainRev
       )
         throw conflict();
-      const result = await history.promote({ sourceRev, mainRev, author: member.name, minimumRev: floor });
+      const result = await history.promote({ sourceRev, mainRev, author: member.name, minimumRev: floor }).catch(error=>{
+        if (error.code==='BRIEF_REVIEW') error.status=409;
+        throw error;
+      });
       clear(member.id);
       return result;
     },

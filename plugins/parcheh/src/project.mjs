@@ -1,3 +1,4 @@
+import { projectBrief, checkDecision } from './brief.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
@@ -24,11 +25,12 @@ function identity(value, kind) {
   return value;
 }
 
-function submissionDigest(baseRev, changes, author, pinned, title, ifUnchanged) {
+function submissionDigest(baseRev, changes, author, pinned, title, ifUnchanged, brief, reviewedDecision) {
   const hash = createHash('sha256').update(JSON.stringify([baseRev, author]));
   // Preserve existing retry digests for untitled Main submissions.
   if (pinned || title) hash.update(JSON.stringify({pinned, title}));
   if (ifUnchanged) hash.update('ifUnchanged');
+  if (brief || reviewedDecision!==undefined) hash.update(JSON.stringify({brief,reviewedDecision}));
   for (const change of changes) hash.update(JSON.stringify(change));
   return hash.digest('hex');
 }
@@ -282,17 +284,24 @@ function history(storage) {
         if (!source || source.rev < minimumRev || main.rev !== mainRev || sourceRev === mainRev)
           throw fault('STALE_VERSION', 'The selected version or Main has changed.');
         const tree = await readTree(storage, source.oid);
-        const patch = treeDifference(await readTree(storage, main.oid), tree);
+        const paths = Object.keys(treeDifference(await readTree(storage, main.oid), tree));
+        const active = projectBrief(entries,main.rev,minimumRev).decision;
+        const original = projectBrief(entries,source.rev,minimumRev).decision;
+        // Even with the same source, a save made before the poster was
+        // reconciled must not replace a later reviewed copy.
+        if (active && paths.some(path=>path===active.source ||
+          (active.affects.includes(path) && (active.rev!==original?.rev || original.needsReview.includes(path)))))
+          throw fault('BRIEF_REVIEW','Review changes to the shared decision before promoting.');
         const result = await append(storage, entries.at(-1), main, tree, {
           actor: identity(author, 'author'), baseRev: mainRev, sourceRev,
-          paths: Object.keys(patch), supersededPaths: [],
+          paths, supersededPaths: [],
         });
         if (!result) throw fault('STALE_VERSION', 'The project changed during promotion.');
         return receipt(result);
       });
     },
 
-    async submit({ id, baseRev, changes, author, pinned = false, title, ifUnchanged, recovered = false, caption, savedAt, followingPaths }, {scopeRev=1, minimumRev=1, excluded=new Set(), originalRules}={}) {
+    async submit({ id, baseRev, changes, author, pinned = false, title, ifUnchanged, recovered = false, caption, savedAt, followingPaths, brief, reviewedDecision }, {owner=false, scopeRev=1, minimumRev=1, excluded=new Set(), originalRules}={}) {
       id = identity(id, 'submission ID');
       author = identity(author, 'author');
       if (!Number.isSafeInteger(baseRev) || baseRev < minimumRev) {
@@ -303,7 +312,7 @@ function history(storage) {
       if (title !== undefined && (identity(title, 'title').length > 72 || title !== title.trim()))
         throw fault('INVALID_SUBMISSION', 'Use a short change title.');
       // A retry after a lost acknowledgement may be the first request marked recovered.
-      const digest = submissionDigest(baseRev, patch, author, pinned, title, ifUnchanged);
+      const digest = submissionDigest(baseRev, patch, author, pinned, title, ifUnchanged, brief, reviewedDecision);
 
       return inOrder(storage, async () => {
         for (;;) {
@@ -352,9 +361,22 @@ function history(storage) {
             }
           }
           if (!fork) checkedEntries(merged.tree);
+          if (brief?.decision && (line || !owner))
+            throw fault('BRIEF_REVIEW','Only the owner can record an approved decision on Main.');
+          const active = projectBrief(revisions,head.rev,minimumRev);
+          checkDecision(active,patch,brief,baseRev,reviewedDecision,owner,fork ? candidate : merged.tree);
+          if (active.decision && merged.supersededPaths.some(path=>active.decision.affects.includes(path)))
+            throw fault('BRIEF_REVIEW','The affected file changed. Reconcile the latest copy before publishing.');
+          if (brief?.decision) {
+            try {
+              const references = [brief.source,...brief.affects].map(path=>[path]);
+              await checkIgnoredPaths(merged.tree,references);
+              if (originalRules) await checkIgnoredPaths(originalRules,references);
+            } catch { throw fault('INVALID_BRIEF','Only accepted shared files can be referenced.'); }
+          }
           const result = await append(storage, tip, fork ? base : head, fork ? candidate : merged.tree, {
             actor: author, id, digest, baseRev, ...(line && {line}), ...(title && {title}),
-            ...(caption && {caption}), ...(savedAt && {savedAt}),
+            ...(caption && {caption}), ...(savedAt && {savedAt}), ...(brief && {brief}),
             ...(recovered && {recovered:true}), paths: patch.map(([name]) => name),
             supersededPaths: fork ? [] : merged.supersededPaths,
           }, fork ? baseTree : headTree);

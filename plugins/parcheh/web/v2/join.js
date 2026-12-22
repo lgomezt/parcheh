@@ -38,6 +38,8 @@ function launchApp(url) {
 
 function mount() {
   const choices = [...document.querySelectorAll('[data-client]')];
+  const other = choices.find(choice => choice.dataset.client === 'other');
+  if (roomMeta) other.querySelector('span').textContent = 'Copy request';
   const prompt = element('prompt');
   const manual = element('manual');
   const status = element('status');
@@ -106,6 +108,7 @@ function mount() {
     status.textContent = '';
     prompt.hidden = true;
     manual.value = '';
+    element('copy').hidden = false;
 
     if (roomMeta) {
       agentChosen();
@@ -150,6 +153,13 @@ function mount() {
     showPrompt(request);
     const client = clients[choice.dataset.client];
     if (client) launchApp(client.compose + encodeURIComponent(request));
+    else if (roomMeta) {
+      element('copy').hidden = true;
+      const copied = await copyText(request);
+      if (interaction !== attempt) return;
+      status.textContent = copied ? 'Request copied. Paste it in your coding chat.' : 'Select and copy the request below.';
+      if (!copied) {manual.focus(); manual.select();}
+    }
   };
 
   const claimInput = element('claim-email');
@@ -281,7 +291,9 @@ async function showPreview() {
 
 
 function connectRoom() {
-  const local = 'http://127.0.0.1:' + roomMeta.dataset.port;
+  const webkit = /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|CriOS|Edg\//.test(navigator.userAgent);
+  const port = Number(roomMeta.dataset.port);
+  const local = webkit ? 'https://127.0.0.1:' + (port===65535 ? 65534 : port+1) : 'http://127.0.0.1:' + port;
   const frame = document.createElement('iframe');
   frame.title = 'parcheh room';
   frame.referrerPolicy = 'no-referrer';
@@ -304,12 +316,22 @@ function connectRoom() {
   const reconnect = document.createElement('button');
   reconnect.type = 'button';
   reconnect.className = 'action';
+  const copyRoom = document.createElement('button');
+  copyRoom.type = 'button';
+  copyRoom.className = 'action';
+  copyRoom.textContent = 'Copy room address';
+  copyRoom.hidden = true;
+  copyRoom.onclick = async () => {
+    const copied = await copyText(location.origin + location.pathname);
+    copyRoom.textContent = copied ? 'Address copied' : 'Copy the address from your browser';
+  };
   reconnect.textContent = 'Try again';
   reconnect.hidden = true;
-  element('flow').append(connection, reconnect);
+  element('flow').append(connection, reconnect, copyRoom);
   reconnect.onclick = retryConnection;
   function retryConnection() {
     attempts = 0;
+    copyRoom.hidden = true;
     reconnect.hidden = true;
     connection.textContent = started ? 'Connecting to this computer…' : '';
     connect();
@@ -322,6 +344,12 @@ function connectRoom() {
       connection.textContent = 'Waiting for parcheh on this computer. If your browser asks, allow local access to see the project.';
       reconnect.hidden = false;
     }
+    // The helper may start after the prepared message is sent. Keep retrying
+    // in the same tab even while showing the alternative.
+    if (started && attempts >= 5 && !denied && webkit) {
+      connection.textContent = 'Safari needs a trusted local connection. Finish joining in your agent, or open this same address in Chrome on your Mac.';
+      copyRoom.hidden = false;
+    }
     if (denied) return;
     frame.src = local + '/bridge';
     retry = setTimeout(connect, attempts < 6 ? 750 : 2000);
@@ -332,6 +360,7 @@ function connectRoom() {
     if (data?.type === 'parcheh:bridge') {
       clearTimeout(retry);
       connection.textContent = '';
+      copyRoom.hidden = true;
       reconnect.hidden = true;
       attempts = 0;
       frame.contentWindow.postMessage({type:'parcheh:room',room:roomMeta.content,code:location.pathname.slice(6),tab},local);

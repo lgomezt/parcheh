@@ -1,4 +1,5 @@
 import http from 'node:http';
+import {localOrigin,previewEmbed,secureListener} from './loopback-https.mjs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { brandedShell, embeddedShell, projectAsset, projectAssetBytes, projectAssetPolicy } from './project-assets.mjs';
@@ -45,7 +46,7 @@ async function jsonBody(req, limit = 4096) {
   }
 }
 
-export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTree, getVersion, independent, initialRev, guestRelay, onActivity, embed, synchronize }) {
+export async function startLocalPreviewServer({ home, roomId, hostBrowserToken, getTree, getVersion, independent, initialRev, guestRelay, onActivity, embed, synchronize }) {
   const localBrowserToken = randomBytes(32).toString('base64url');
   let currentRev = initialRev, visiting;
   let assetToken = randomBytes(32).toString('base64url');
@@ -71,8 +72,10 @@ export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTre
     res.setHeader('x-content-type-options', 'nosniff');
     res.setHeader('x-frame-options', 'DENY');
     try {
-      const port = server.address().port;
+      const port = req.socket.localPort;
+      const endpoint = localOrigin(req.socket);
       const host = req.headers.host;
+      const frame = previewEmbed(embed,req.socket);
       if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) {
         res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
         return res.end('Unknown host.');
@@ -83,7 +86,7 @@ export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTre
 
       const isAsset = path === '/app-bridge.mjs' || path.startsWith('/project-assets/');
       if (embed && req.method === 'GET' && path === '/embed/' + roomId && req.headers['sec-fetch-dest'] === 'iframe') {
-        return await embeddedShell(res, brandedShell(shellPolicy,'http://'+host), embed);
+        return await embeddedShell(res, brandedShell(shellPolicy,endpoint), frame);
       }
       const isTopLevelViewNavigation = req.method === 'GET' &&
         path === '/view/' + roomId &&
@@ -95,7 +98,7 @@ export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTre
           return res.end('Cross-site request blocked.');
         }
         const origin = req.headers.origin;
-        if (origin && origin !== `http://127.0.0.1:${port}` && origin !== `http://localhost:${port}`) {
+        if (origin && origin !== endpoint && (req.socket.encrypted || origin !== `http://localhost:${port}`)) {
           res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
           return res.end('Unknown origin.');
         }
@@ -104,7 +107,7 @@ export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTre
       if (req.method === 'GET') {
         if (path === '/view/' + roomId) {
           const data = await readFile(new URL('project.html', new URL('../web/v2/', import.meta.url)));
-          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': brandedShell(shellPolicy,'http://'+host) });
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': brandedShell(shellPolicy,endpoint) });
           return res.end(data);
         }
         if (path === '/app-bridge.mjs') {
@@ -142,7 +145,7 @@ export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTre
             res.removeHeader('x-frame-options');
             res.writeHead(200, {
               'content-type': file.type,
-              'content-security-policy': projectAssetPolicy(`http://127.0.0.1:${port}`, prefix, embed),
+              'content-security-policy': projectAssetPolicy(endpoint, prefix, frame),
               'access-control-allow-origin': '*',
             });
             return res.end(projectAssetBytes(file));
@@ -242,7 +245,9 @@ export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTre
   });
 
   const port = server.address().port;
+  const secure = embed ? await secureListener(home,server) : undefined;
   return {
+    securePreview:secure?.origin,
     browserUrl: `http://127.0.0.1:${port}/view/${roomId}#${localBrowserToken}`,
     port,
     pushPointers,
@@ -253,6 +258,7 @@ export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTre
       assetToken = randomBytes(32).toString('base64url');
     },
     close() {
+      secure?.close();
       pointerStreams.clear();
       server.close();
       server.closeAllConnections?.();

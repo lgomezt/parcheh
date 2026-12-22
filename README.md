@@ -123,7 +123,7 @@ Keep these steps in your tools. Preserve the original request and invitation. Ne
 - **“Could not reach the parcheh relay”, “address lookup failed” or “connection timed out”.** Keep the installation. Check the relay from the user’s Mac, outside a restricted tool network with permission if necessary. From this checkout run `node tools/check-routes.mjs --setup`. Without a checkout or Node, use `curl -fsS --max-time 6 https://parcheh.augi.ca/healthz` and confirm JSON with `ok: true` and `service: "parcheh-relay"`. The Node check retries transient failures once. With curl, retry a timeout once. Never disable certificate checks or change network settings.
 - **Relay reachable.** Check `room_status` for an existing session first. If a connection error prevented joining, retry once with the same link. Never start a duplicate room. A health check alone cannot confirm membership.
 - **Relay still unreachable.** If tools are present, say “parcheh is installed 🍀 I couldn’t reach the room service from here.” Keep the failure stage and time in the chat for diagnosis. Don’t send the person to another website or ask for another invitation.
-- **Already hosting or already joined.** Check local room status and reopen the existing private preview for that room. If this Mac has no matching membership, preserve the error for diagnosis. Never assume a guest is the host from a network error. Only a confirmed “This room is no longer available” calls for a fresh invite.
+- **Already hosting or already joined.** Check local room status and return to the original tab. Use the current room address if the tab is closed. Keep any legacy private preview address on this Mac. If this Mac has no matching membership, preserve the error for diagnosis. Never assume a guest is the host from a network error. Only a confirmed “This room is no longer available” calls for a fresh invite.
 
 ### Keeping parcheh up to date
 
@@ -135,13 +135,20 @@ If you’re testing with an older pilot install, finish the current room first. 
 
 ## How to use it
 
-1. Ask your agent to start a parcheh room.
-2. Share the invitation. Keep your personal preview link private.
-3. Your collaborator can open the invitation or paste it straight into their coding app and ask to join.
+1. Ask your agent to start a room. On an Apple silicon Mac with parcheh 0.5.3, the short address in chat, your browser and **Invite** is the same. Keep the host Mac awake.
+2. Send the address privately. An empty room starts with **Anyone with the link**. Guests can edit immediately. An existing project starts with **Only people I invite**. Tell the host agent whom to invite. Admitted editors get the project and its accepted history.
+3. Open the link in Chrome. Choose your coding app and send the prepared message. Or click **Copy request**, paste it into your coding chat and send. If you already have the link in chat, ask your agent to join directly.
+4. Return to the original tab. Allow local access if asked. You’ll see the project or a blank canvas with everyone’s cursors. If the connection is interrupted, keep the tab open and use **Try again**.
+
+**Returning.** On the same Mac, use the same coding app to continue. A new browser profile or device needs its own connection. For an invite-only room, use the invited email and verify in the coding chat. Email delivery must be configured on the relay. If verification fails, the room stays private.
+
+**Room lifetime.** A link works for up to eight hours. The host can replace it earlier. A relay restart also expires the link. The host can reopen the same saved project with its history and send a new address. Keep older personal preview links private.
+
+**Safari is experimental.** The local connection requires separate certificate setup and trust on each participating Mac. If it’s unavailable, choose **Copy room address** and open that same address in Chrome. Leave browser protections enabled.
 
 ## Try a live edit
 
-On Apple silicon Macs, open a fresh chat in each coding app. Ask one agent to start an empty parcheh room. Share the invitation from chat and keep the host Mac awake. Join in the other app and ask it to make a page with a blue button. Ask the first agent to turn it green. Check that both previews update. Keep personal preview links private.
+On Apple silicon Macs, open a fresh chat in each coding app. Ask one agent to start an empty parcheh room. Share the invitation from chat and keep the host Mac awake. Join in the other app and ask it to make a page with a blue button. Ask the first agent to turn it green. Check that both original tabs update. Ask the second agent what changed. It can read the accepted version and any project notes shared with the edit. Private chats and unfinished drafts stay local.
 
 **Approvals.** Approving Start or Join lets this app on this Mac read shared files and history and publish completed text edits for your membership. Your coding app decides when to prompt. Existing settings stay unchanged. To reduce repeat prompts, review the optional preset for [Codex marketplace](https://github.com/lgomezt/parcheh/blob/main/plugins/parcheh/optional-live-edits.toml) or [Antigravity CLI](https://github.com/lgomezt/parcheh/blob/main/plugins/parcheh/optional-live-edits.json). Merge only those entries into the matching registration if you choose. Keep stricter policies. The preset asks at entry and allows only `read_room` and `publish_changes` without repeated approval. Remove the added entries to undo it.
 
