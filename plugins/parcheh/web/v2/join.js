@@ -11,11 +11,19 @@ const clients = {
 };
 const setupHint = '\nIf parcheh is missing, help me install it from https://github.com/lgomezt/parcheh before joining.';
 
-if (!link.hash) {
+const roomMeta = document.querySelector('meta[name=parcheh-room]');
+const tab = roomMeta && crypto.randomUUID();
+if (!roomMeta && !link.hash) {
   try { link.hash = sessionStorage.getItem(invitationKey) || ''; } catch {}
   if (invitePattern.test(link.hash)) history.replaceState(null,'',link.href);
 }
-if (invitePattern.test(link.hash)) {
+if (roomMeta) {
+  if (location.search || location.hash) history.replaceState(null,'',location.pathname);
+  mount();
+  connectRoom();
+} else if (location.pathname.startsWith('/room/')) {
+  element('message').textContent = 'This link is no longer active. Ask the host for the current room link.';
+} else if (invitePattern.test(link.hash)) {
   if (!restoreBrowser(link)) mount();
 } else element('message').textContent = 'Ask your collaborator for the complete invitation.';
 
@@ -43,7 +51,7 @@ function mount() {
   const handoffUnavailable = 'Choose an agent to join without connecting this tab.';
 
   const room = /^\/r\/([a-f0-9-]+)$/.exec(link.pathname)?.[1];
-  let policy = { sharingMode: 'instant' };
+  let policy = { sharingMode: roomMeta?.dataset.mode || 'instant' };
   async function fetchPolicy() {
     try {
       let res = await fetch('/v1/rooms/' + room + '/policy').catch(() => null);
@@ -62,9 +70,13 @@ function mount() {
       if (hint) hint.textContent = policy.domainHint ? 'Requires verified ' + policy.domainHint + ' email' : 'Requires verified email';
     }
   }
-  fetchPolicy();
+  if (!roomMeta) fetchPolicy();
+  else if (policy.sharingMode === 'restricted') {
+    element('message').textContent = 'Only invited people can edit. Your agent will check your verified email.';
+  }
 
   function buildJoinRequest(token, emailHint = activeEmailParam) {
+    if (roomMeta) return 'Use parcheh’s join_room tool directly. Do not open the link.\n' + location.origin + location.pathname + '\nUse tabId ' + tab + '.';
     let urlStr = preparedUrl || link.href;
     if (token) urlStr += '&claim=' + token;
     else if (emailHint) urlStr += '&email=' + encodeURIComponent(emailHint);
@@ -84,7 +96,9 @@ function mount() {
     prompt.hidden = true;
     manual.value = '';
 
-    if (policy.sharingMode === 'email') {
+    if (roomMeta) {
+      element('message').textContent = 'Send the request in your coding agent. This tab will become the room.';
+    } else if (policy.sharingMode === 'email') {
       const emailInput = element('guest-email');
       const emailVal = emailInput?.value?.trim() || '';
       if (!emailVal || !emailVal.includes('@')) {
@@ -187,7 +201,10 @@ function mount() {
     }
   };
 
-  prepareBrowserHandoff(link, (url, state) => {
+  if (roomMeta) {
+    for (const choice of choices) choice.disabled = false;
+    element('copy').disabled = false;
+  } else prepareBrowserHandoff(link, (url, state) => {
     preparedUrl = url;
     if (state === 'expired') status.textContent = 'This invitation is no longer valid. Ask the host for a new link.';
     else if (state === 'retry') status.textContent = 'Reconnecting to the room…';
@@ -200,7 +217,7 @@ function mount() {
     if (!waiting && !prompt.hidden && selection === other) showPrompt(buildJoinRequest(activeClaimToken));
   });
   element('flow').hidden = false;
-  showPreview();
+  if (!roomMeta) showPreview();
 }
 
 async function showPreview() {
@@ -266,4 +283,78 @@ async function showPreview() {
     preview.onerror = () => URL.revokeObjectURL(previewUrl);
     preview.src = previewUrl;
   } catch {}
+}
+
+
+function connectRoom() {
+  const local = 'http://127.0.0.1:' + roomMeta.dataset.port;
+  const frame = document.createElement('iframe');
+  frame.title = 'parcheh room';
+  frame.referrerPolicy = 'no-referrer';
+  frame.allow = 'clipboard-write';
+  frame.style.cssText = 'position:fixed;inset:0;border:0;width:100%;height:100%;opacity:0;pointer-events:none';
+  const main = document.querySelector('main');
+  let permission;
+  navigator.permissions?.query({name:'local-network-access'}).then(result => {
+    permission = result;
+    result.onchange = () => {
+      if (result.state === 'granted' && !reconnect.hidden) reconnect.click();
+    };
+  }).catch(() => {});
+  let retry, attempts = 0;
+  const reconnect = document.createElement('button');
+  reconnect.type = 'button';
+  reconnect.textContent = 'Try again';
+  reconnect.hidden = true;
+  element('message').after(reconnect);
+  reconnect.onclick = () => {
+    attempts = 0;
+    reconnect.hidden = true;
+    element('message').textContent = 'Connecting to this computer…';
+    connect();
+  };
+  function connect() {
+    clearTimeout(retry);
+    const denied = permission?.state === 'denied';
+    if (++attempts === 5 || denied) {
+      element('message').textContent = 'Waiting for parcheh on this computer. If your browser asks, allow local access to see the project.';
+      reconnect.hidden = false;
+    }
+    if (denied) return;
+    frame.src = local + '/bridge';
+    retry = setTimeout(connect, attempts < 6 ? 750 : 2000);
+  }
+  window.addEventListener('message', event => {
+    if (event.source !== frame.contentWindow || event.origin !== local) return;
+    const data = event.data;
+    if (data?.type === 'parcheh:bridge') {
+      clearTimeout(retry);
+      if (!reconnect.hidden) element('message').textContent = '';
+      reconnect.hidden = true;
+      attempts = 0;
+      frame.contentWindow.postMessage({type:'parcheh:room',room:roomMeta.content,code:location.pathname.slice(6),tab},local);
+    } else if (data?.type === 'parcheh:render' || data?.type === 'parcheh:loaded') {
+      const url = data.roomUrl && new URL(data.roomUrl);
+      if (url && url.origin === location.origin && /^\/room\/[a-zA-Z0-9_-]{16}$/.test(url.pathname)) {
+        history.replaceState(null,'',url.pathname);
+      }
+      document.title = data.title || 'Your room · parcheh';
+      main.hidden = true;
+      frame.style.opacity = '1';
+      frame.style.pointerEvents = 'auto';
+      document.body.style.overflow = 'hidden';
+      requestAnimationFrame(() => {
+        if (data.type === 'parcheh:render' && main.hidden && !document.hidden) frame.contentWindow.postMessage({type:'parcheh:shown'},local);
+      });
+    } else if (data?.type === 'parcheh:waiting' || data?.type === 'parcheh:offline') {
+      frame.style.opacity = '0';
+      frame.style.pointerEvents = 'none';
+      main.hidden = false;
+      document.body.style.overflow = '';
+      element('message').textContent = 'Reconnecting. You can keep this tab open.';
+      if (data.type === 'parcheh:offline') connect();
+    }
+  });
+  document.body.append(frame);
+  connect();
 }

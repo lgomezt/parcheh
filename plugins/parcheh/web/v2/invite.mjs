@@ -14,14 +14,17 @@ export async function copyText(value) {
   return copied;
 }
 
-export async function mountInvite(room,token) {
+export async function mountInvite(room,token,outer) {
   if (!token) return;
   const response = await fetch('/api/rooms/' + room + '/invite', {
     headers:{Authorization:'Bearer ' + token}, redirect:'error', credentials:'omit', cache:'no-store',
   });
   if (!response.ok) return;
-  const invite = new URL((await response.json()).inviteUrl);
-  if (invite.pathname !== '/r/' + room || !/^#[a-zA-Z0-9_-]+$/.test(invite.hash) || !['http:','https:'].includes(invite.protocol)) return;
+  let invite = new URL((await response.json()).inviteUrl);
+  const validRoom = value => value?.origin === outer && /^\/room\/[a-zA-Z0-9_-]{16}$/.test(value.pathname) &&
+    !value.hash && !value.search && !value.username && !value.password;
+  if (outer && !validRoom(invite)) return;
+  if (!outer && (invite.pathname !== '/r/' + room || !/^#[a-zA-Z0-9_-]+$/.test(invite.hash) || !['http:','https:'].includes(invite.protocol))) return;
   if (invite.origin === location.origin) {
     try { sessionStorage.setItem('parcheh:invitation:' + invite.pathname,invite.hash); } catch {}
     history.replaceState(null,'',invite.href);
@@ -113,4 +116,12 @@ export async function mountInvite(room,token) {
     }
   };
   document.body.append(button, feedback);
+  if (outer) return value => {
+    if (invite.href === value) return;
+    manual?.remove();
+    const next = value && new URL(value);
+    button.disabled = button.hidden = !validRoom(next);
+    button.style.display = button.hidden ? 'none' : 'grid';
+    if (!button.hidden) invite = next;
+  };
 }

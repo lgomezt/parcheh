@@ -1,3 +1,6 @@
+import { normalizeEmail } from './auth-tokens.mjs';
+import { bridgePort, codeDigest, roomCode, roomPath } from './room-link.mjs';
+import { startRoomBridge } from './room-bridge.mjs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
@@ -9,7 +12,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { loadOrCreateDeviceIdentity, saveDeviceCertificate, loadDeviceCertificates } from './device-identity.mjs';
 import { checkSourceRoot } from './project-tree.mjs';
-import { draftFiles } from './desktop-draft.mjs';
+import { draftFiles, liveChanges, readSharedText, replaceOnce } from './desktop-draft.mjs';
 import { invalidDisplayName, normalizeDisplayName } from './display-name.mjs';
 import { encryptTabHandoff } from './relay-crypto.mjs';
 import { startLocalPreviewServer } from './local-preview.mjs';
@@ -110,9 +113,29 @@ function parseInvite(input, allowLanHttp) {
   return { room, origin: url.origin, inviteSecret: secret, handoff, claim, email };
 }
 
-const guestRelaysByToken = new Map();
-const guestRelaysByRoom = new Map();
-const activePreviewServers = new Map();
+// The helper owns live connections. Each tool socket still owns its own
+// workspace grants, editing timers and exclusive draft locks.
+export function createRoomRuntime(onActivity = () => {}) {
+  const guestRelaysByToken = new Map();
+  const guestRelaysByRoom = new Map();
+  const activePreviewServers = new Map();
+  const reconnecting = new Map();
+  const updates = new Map();
+  const runtime = {
+    guestRelaysByToken, guestRelaysByRoom, activePreviewServers, reconnecting, updates, onActivity,
+    closed: false,
+    close() {
+      runtime.closed = true;
+      runtime.bridge?.close();
+      for (const preview of activePreviewServers.values()) preview.close();
+      for (const relay of guestRelaysByRoom.values()) relay.close();
+      guestRelaysByToken.clear();
+      guestRelaysByRoom.clear();
+      activePreviewServers.clear();
+    },
+  };
+  return runtime;
+}
 
 async function isRelayOrigin(origin) {
   try {
@@ -181,6 +204,20 @@ async function writeJson(path, data) {
   }
 }
 
+// Wait only for a short operation that already owns the database. Sleeping
+// asynchronously lets the other chat complete its work on this event loop.
+async function waitForLock(db, timeout, message) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    try { db.exec('BEGIN EXCLUSIVE'); return; }
+    catch (error) {
+      if (error.errcode !== 5) throw error;
+      if (Date.now() >= deadline) throw Error(message);
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
+}
+
 function revision(result) {
   if (!result || !Number.isSafeInteger(result.rev) || result.rev < 1 || typeof result.oid !== 'string' || !result.oid) {
     throw new Error('The parcheh host returned an invalid revision.');
@@ -207,8 +244,12 @@ function workspaceInfo(state) {
 }
 
 function browserView(state, hasWebEntry = state.accepted?.hasWebEntry) {
+  if (state.roomLinks && !state.closed) return {
+    browserMode:state.localAppUrl ? 'development-server' : hasWebEntry ? 'project' : 'source-only',
+    roomUrl:state.roomUrl, browserUrl:state.roomUrl,
+  };
   if (state.closed) return { browserMode: 'closed', browserUrl: null };
-  if (state.localAppUrl) {
+  if (state.localAppUrl && state.browserUrl) {
     const url = new URL(state.browserUrl);
     url.hash += '&app=' + encodeURIComponent(state.localAppUrl);
     return { browserMode: 'development-server', browserUrl: url.href };
@@ -245,7 +286,9 @@ async function chooseMacProject() {
   } catch { throw Error('Project selection was cancelled or unavailable.'); }
 }
 
-export async function openClient(env = process.env, { getRoots = async () => [], pickProject = chooseMacProject, openPreviewUrl = url => promisify(execFile)('/usr/bin/open',[url],{timeout:5000}) } = {}) {
+export async function openClient(env = process.env, { roomRuntime, getRoots = async () => [], pickProject = chooseMacProject, openPreviewUrl = process.platform === 'darwin' ? url => promisify(execFile)('/usr/bin/open',[url],{timeout:5000}) : null } = {}) {
+  const runtime = roomRuntime ?? createRoomRuntime();
+  const { guestRelaysByToken, guestRelaysByRoom, activePreviewServers, reconnecting } = runtime;
   const desktop = env.PARCHEH_DESKTOP === '1';
   const { PARCHEH_WORKSPACE_ROOT: workspaceRoot } = env;
   const root = workspaceRoot || !desktop ? await existingDirectory(workspaceRoot, 'PARCHEH_WORKSPACE_ROOT') : null;
@@ -336,35 +379,141 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     throw new Error('Another parcheh process is using the same PARCHEH_HOME.');
   }
   const allowLanHttp = env.PARCHEH_ALLOW_LAN_HTTP === '1';
+  const roomLinks = desktop && env.PARCHEH_ROOM_LINKS === '1' && Boolean(env.PARCHEH_RELAY_ORIGIN);
+  const relayAddress = roomLinks && reachableUrl(env.PARCHEH_RELAY_ORIGIN, false).origin;
+  const localPort = Number(env.PARCHEH_BRIDGE_PORT || bridgePort);
+  const bridgeOrigin = 'http://127.0.0.1:' + localPort;
+  if (roomLinks) {
+    if (!Number.isInteger(localPort) || localPort < 1 || localPort > 65535) throw Error('Invalid bridge port.');
+    if (runtime.origin && runtime.origin !== relayAddress) throw Error('Use the same relay for this helper.');
+    runtime.origin = relayAddress;
+    runtime.opening ??= startRoomBridge({origin:relayAddress, port:localPort, onActivity:runtime.onActivity});
+    try { runtime.bridge = await runtime.opening; }
+    catch {
+      runtime.opening = null;
+      throw Error('The local parcheh connection is unavailable. Reconnect the helper and retry in this chat.');
+    }
+  }
+
+  async function resolveInvitation(input) {
+    const url = reachableUrl(input,allowLanHttp);
+    if (!roomPath.test(url.pathname)) return parseInvite(input,allowLanHttp);
+    if (!roomLinks || url.origin !== relayAddress) throw Error('Use a parcheh helper configured for this room address.');
+    const inviteSecret = roomCode(input,relayAddress);
+    const response = await fetch(relayAddress + '/v1/links/' + codeDigest(inviteSecret), {
+      redirect:'error', signal:AbortSignal.timeout(5000),
+    }).catch(() => null);
+    if (response?.status === 404) throw Error('This room link is no longer active. Ask the host for the current link.');
+    if (!response?.ok) throw Error('Could not reach the room. Retry the same link in this chat.');
+    const {roomId,sharingMode} = await response.json();
+    if (!uuid.test(roomId)) throw Error('Invalid room address.');
+    return {room:roomId, origin:url.origin, inviteSecret, roomUrl:url.href, sharingMode};
+  }
+
   const statePath = (room) => join(home, 'room-' + room + '.json');
   const turnPath = (state, kind) => join(home, 'turn-' + state.turn.id + '-' + kind + '.json');
   const liveTreePath = (state) => join(home, 'room-' + state.room + '-live.json');
   const save = (state) => writeJson(statePath(state.room), state);
 
+  // Never serve a persisted port if this helper has rebound the preview.
+  async function bindPreview(state) {
+    const key = `${home}:${state.room}`;
+    let preview = activePreviewServers.get(key);
+    if (!preview) {
+      let retryAfter = 0, failures = 0;
+      preview = await startLocalPreviewServer({
+        roomId: state.room,
+        hostBrowserToken: state.hostBrowserToken,
+        getTree: () => readJson(liveTreePath(state)),
+        initialRev: state.accepted?.rev ?? 0,
+        embed: state.roomLinks && {outer:relayAddress, bridge:bridgeOrigin},
+        onActivity: runtime.onActivity,
+        synchronize: rev => queueRevision(key,state.room,{rev}),
+        guestRelay: { async rpc(...args) {
+          if (activePreviewServers.get(key) !== preview) throw Error('Preview closed.');
+          if (Date.now() < retryAfter && !guestRelaysByRoom.has(key)) throw Error('Reconnecting to the room.');
+          const relay = await getGuestRelay(state).catch(error => {
+            retryAfter = Date.now() + Math.min(15000, 500 * 2 ** Math.min(5, failures++));
+            throw error;
+          });
+          failures = 0;
+          return relay.rpc(...args);
+        } },
+      });
+      if (runtime.closed) { preview.close(); throw Error('Helper closed.'); }
+      activePreviewServers.set(key, preview);
+    }
+    state.browserUrl = preview.browserUrl;
+  }
+
+  function queueRevision(key, room, message) {
+    const pending = runtime.updates.get(key);
+    if (pending && pending.rev >= message.rev) return pending.done;
+    const done = (pending?.done ?? Promise.resolve()).catch(() => {})
+      .then(() => receiveRevision(key,room,message))
+      .finally(() => { if (runtime.updates.get(key)?.done === done) runtime.updates.delete(key); });
+    runtime.updates.set(key,{rev:message.rev,done});
+    return done;
+  }
+
+  async function receiveRevision(key, room, message) {
+    // A broadcast can arrive during any chat's tool call. Read the current
+    // binding under the same lock so an old callback cannot overwrite a draft.
+    if (runtime.closed) return;
+    const busy = desktop && new DatabaseSync(join(home, 'access-' + room + '.sqlite'));
+    try {
+      if (busy) {
+        while (!runtime.closed) {
+          try { busy.exec('BEGIN EXCLUSIVE'); break; }
+          catch (e) {
+            if (e.errcode !== 5) throw e;
+            await new Promise(done => setTimeout(done, 50));
+          }
+        }
+      }
+      if (!guestRelaysByRoom.has(key) || runtime.closed) return;
+      const current = await readJson(statePath(room));
+      if (!current?.folder || current.closed || current.accepted?.rev >= message.rev) return;
+      await checkSavedDirectory(current.folder, 'Room folder');
+      // A sleeping machine may have missed one or more delta broadcasts.
+      if (!message.packB64 || current.accepted?.rev + 1 !== message.rev) {
+        await refresh(current, await snapshot(current));
+        return;
+      }
+      const { importQuarantinedPack } = await import('./git-pack.mjs');
+      const tree = await importQuarantinedPack(join(current.folder,'git'), Buffer.from(message.packB64,'base64'), message.oid);
+      await refresh(current, { rev: message.rev, oid: message.oid, tree });
+    } finally { if (busy) busy.close(); }
+  }
+
   async function getGuestRelay(state) {
     const key = `${home}:${state.room}`;
-    let gr = guestRelaysByRoom.get(key);
-    if (!gr) {
+    if (runtime.closed) throw Error('Helper closed.');
+    if (guestRelaysByRoom.has(key)) return guestRelaysByRoom.get(key);
+    if (reconnecting.has(key)) return reconnecting.get(key);
+    const connection = reconnect();
+    reconnecting.set(key, connection);
+    try { return await connection; }
+    finally { reconnecting.delete(key); }
+
+    async function reconnect() {
+      const previousPreview = activePreviewServers.get(key);
       const { connectGuestRelay } = await import('./relay-transport.mjs');
       const identity = await loadOrCreateDeviceIdentity(home);
-      gr = await connectGuestRelay({
+      const gr = await connectGuestRelay({
         relayOrigin: state.origin,
         roomId: state.room,
         inviteSecret: state.inviteSecret,
         rejoinMemberId: state.memberId,
         reconnectSecret: state.reconnectSecret,
         deviceIdentity: identity,
-        onRevisionBroadcast: async (revMsg) => {
-          try {
-            if (!state.folder) return;
-            const gitDir = join(state.folder, 'git');
-            const { importQuarantinedPack } = await import('./git-pack.mjs');
-            const packBuf = Buffer.from(revMsg.packB64, 'base64');
-            const tree = await importQuarantinedPack(gitDir, packBuf, revMsg.oid);
-            await refresh(state, { rev: revMsg.rev, oid: revMsg.oid, tree });
-          } catch {}
-        },
+        onPointers: sample => activePreviewServers.get(key)?.pushPointers(sample),
+        onRevisionBroadcast: msg => queueRevision(key, state.room, msg).catch(() => {}),
       });
+      if (runtime.closed || state.closed || (previousPreview && previousPreview !== activePreviewServers.get(key))) {
+        gr.close();
+        throw Error('Preview closed.');
+      }
       const currentGr = gr;
       gr.onClose(() => {
         if (guestRelaysByRoom.get(key) === currentGr) guestRelaysByRoom.delete(key);
@@ -376,8 +525,8 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       if (state.memberToken) {
         guestRelaysByToken.set(state.memberToken, gr);
       }
+      return gr;
     }
-    return gr;
   }
 
   // Keep local drafts usable offline without sending relay credentials over direct HTTP.
@@ -393,6 +542,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     if (!uuid.test(room)) throw new Error('Enter a parcheh room ID.');
     const state = await readJson(statePath(room));
     if (!state) throw new Error('This parcheh process has no local binding for that room.');
+    if (state.roomLinks && (!roomLinks || state.relayAddress !== relayAddress)) throw Error('Reopen this room with its original parcheh helper.');
     await checkSavedDirectory(state.folder, 'Room folder');
     reachableUrl(state.origin, allowLanHttp);
     if (state.transport === 'relay' && !state.closed) {
@@ -400,19 +550,11 @@ export async function openClient(env = process.env, { getRoots = async () => [],
         relayFailures.set(state, error);
         return null;
       });
-      if (gr && state.hostBrowserToken && !activePreviewServers.has(`${home}:${state.room}`)) {
-        const previewServer = await startLocalPreviewServer({
-          roomId: state.room,
-          hostBrowserToken: state.hostBrowserToken,
-          getTree: () => readJson(liveTreePath(state)),
-          getRev: () => state.accepted?.rev ?? 0,
-          guestRelay: gr,
-          localAppUrl: state.localAppUrl,
-        });
-        activePreviewServers.set(`${home}:${state.room}`, previewServer);
-        state.browserUrl = previewServer.browserUrl;
-      }
+      if (state.hostBrowserToken && (gr || activePreviewServers.has(`${home}:${state.room}`))) {
+        await bindPreview(state);
+      } else state.browserUrl = null;
     }
+    if (state.roomLinks) runtime.bridge.update(state);
     return state;
   }
 
@@ -438,6 +580,14 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     return path;
   }
 
+  async function updateAddress(state, remote) {
+    if (!state.roomLinks || !remote || !Object.hasOwn(remote,'roomUrl') || remote.roomUrl === state.roomUrl) return;
+    if (remote.roomUrl !== null) roomCode(remote.roomUrl,relayAddress);
+    state.roomUrl = remote.roomUrl;
+    if (state.folder) await save(state);
+    runtime.bridge.update(state);
+  }
+
   async function snapshot(state) {
     if (!process.env.PARCHEH_LEGACY_SNAPSHOT) {
       try {
@@ -445,6 +595,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
         const packRes = await memberRpc(state, 'pack', { haveOids });
         if (packRes?.oid && packRes?.packBase64) {
           revision(packRes);
+          await updateAddress(state,packRes);
           const packBuf = Buffer.from(packRes.packBase64, 'base64');
           const gitDir = join(state.folder, 'git');
           const { importQuarantinedPack } = await import('./git-pack.mjs');
@@ -455,6 +606,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     }
     const remote = await memberRpc(state, 'snapshot');
     revision(remote);
+    await updateAddress(state,remote);
     if (!isTree(remote.tree)) {
       throw new Error('The parcheh host returned an invalid project tree.');
     }
@@ -554,6 +706,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     const path = await syncLiveDirectory(state, remote.tree);
     state.accepted = { ...current, path, hasWebEntry: Object.hasOwn(remote.tree, 'index.html') };
     await save(state);
+    activePreviewServers.get(`${home}:${state.room}`)?.setRevision(current.rev);
   }
 
   async function install(state) {
@@ -589,6 +742,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
 
   async function browserSettings(state, { pointers, actions }, fresh = false) {
     const status = await memberRpc(state, 'status');
+    await updateAddress(state,status);
     const { sharing } = status;
     if (!sharing || typeof sharing.pointers !== 'boolean' || typeof sharing.actions !== 'boolean') {
       // The earliest hosts support code collaboration without configurable browser sharing.
@@ -605,7 +759,13 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     return status;
   }
 
-  async function readyView(state, local, openPreview, progress) {
+  async function readyView(state, local, openPreview, progress, tabId) {
+    if (state.roomLinks) {
+      const canOpen = openPreviewUrl && env.PARCHEH_OPEN_BROWSER !== '0' && openPreview !== false;
+      const displayStatus = await runtime.bridge.present(state, tabId, canOpen ? openPreviewUrl : null);
+      progress(100, displayStatus === 'visible' ? 'Room visible' : 'Joined. Waiting for the room tab.');
+      return {...local, ...browserView(state), displayStatus};
+    }
     if (desktop && process.platform === 'darwin' && env.PARCHEH_OPEN_BROWSER !== '0' && openPreview !== false &&
         local.browserUrl && (!state.openedPreview || openPreview === true)) {
       try {
@@ -619,10 +779,11 @@ export async function openClient(env = process.env, { getRoots = async () => [],
   }
 
   async function start_room({ source, newProject, projectName, continueFromRoom, workspaceParent, displayName, pointers, actions, openPreview, allowGuestInvite, sharingMode, allowedEmails, allowedDomain }, progress = () => {}) {
+    if (roomLinks) sharingMode ??= newProject ? 'instant' : 'restricted';
     if (sharingMode !== undefined && !['instant', 'email', 'restricted'].includes(sharingMode)) {
       throw new Error("sharingMode must be 'instant', 'email', or 'restricted'.");
     }
-    if (sharingMode === 'restricted' && !allowedEmails && !allowedDomain) {
+    if (!roomLinks && sharingMode === 'restricted' && !allowedEmails && !allowedDomain) {
       throw new Error('Restricted rooms require allowedEmails or allowedDomain.');
     }
     if (newProject && (source || continueFromRoom)) {
@@ -650,7 +811,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     const { launchHost: startHost } = await import('./room-process.mjs');
     const launch = () => startHost({
       source: selected, continuityHome:home, continueFromRoom, deferPublish:true, displayName: name, storage: join(home, 'host-' + randomUUID()), bind, port, publicOrigin,
-      relayOrigin,
+      relayOrigin: roomLinks ? relayAddress : relayOrigin, roomLinks, bridgeOrigin,
       allowGuestInvite,
       sharingMode: sharingMode || 'instant',
       allowedEmails: allowedEmails || null,
@@ -678,10 +839,14 @@ export async function openClient(env = process.env, { getRoots = async () => [],
           const result = await api.room_status({room:id});
           if (!result.connected) throw Error('The project host still owns this room but could not be reached. Retry when the host responds.');
           const invite = await rpc(state.origin,id,'host-invite',state.memberToken,{});
-          const parsed = parseInvite(invite.inviteUrl,allowLanHttp);
+          const parsed = await resolveInvitation(invite.inviteUrl);
           if (parsed.room !== id || parsed.origin !== new URL(relayOrigin || state.browserUrl).origin) throw Error('The running room returned an invalid invitation.');
           if (pointers !== undefined || actions !== undefined) {
             result.sharing = (await api.configure_browser({room:id,pointers,actions})).sharing;
+          }
+          if (state.roomLinks) {
+            state.roomUrl = invite.inviteUrl;
+            await save(state);
           }
           return readyView(await load(id), {...result, inviteUrl:invite.inviteUrl}, openPreview ?? true, progress);
         }
@@ -690,9 +855,11 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       if (!host) throw error;
     }
     try {
-      parseInvite(host.inviteUrl, allowLanHttp);
+      if (roomLinks) roomCode(host.inviteUrl, relayAddress);
+      else parseInvite(host.inviteUrl, allowLanHttp);
       const origin = reachableUrl(host.localBaseUrl ?? host.baseUrl, allowLanHttp).origin;
-      const state = { ...binding(host.roomId, origin, host, allowLanHttp, host.baseUrl), host: true };
+      const state = { ...binding(host.roomId, origin, host, allowLanHttp, host.baseUrl), host: true,
+        ...(roomLinks && {roomLinks, relayAddress, roomUrl:host.inviteUrl}) };
       const { sharing } = await browserSettings(state, { pointers, actions }, true);
       state.folder = await mkdtemp(join(parent, '.parcheh-room-' + state.room + '-'));
       progress(60, 'Room created');
@@ -711,6 +878,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
         ...await readyView(state,local,openPreview,progress),
         sharing,
         inviteUrl: host.inviteUrl,
+        ...(roomLinks && {sharingMode}),
         ...(secretWarnings.length && { secretWarnings }),
         ...(buildConfigPaths.length && { buildConfigPaths }),
       };
@@ -720,9 +888,10 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     }
   }
 
-  async function join_room({ inviteUrl, workspaceParent, displayName, pointers, actions, openPreview, email }, progress = () => {}) {
+  async function join_room({ inviteUrl, tabId, workspaceParent, displayName, pointers, actions, openPreview, email, code, resend }, progress = () => {}, invitation) {
     const name = entryDisplayName(displayName);
-    const { room, origin, inviteSecret, handoff, claim, email: urlEmail } = parseInvite(inviteUrl, allowLanHttp);
+    const { room, origin, inviteSecret, handoff, claim, email: urlEmail, roomUrl, sharingMode } = invitation ?? await resolveInvitation(inviteUrl);
+    if (tabId && !uuid.test(tabId)) throw Error('Use the tab reference from the prepared message.');
     // A relay invitation and the host's private loopback view have different origins.
     // Never send the owner's browser credential to a supplied tab handoff.
     const saved = await readJson(statePath(room));
@@ -730,7 +899,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       const state = await load(room);
       if (state.closed) throw new Error('This room has ended. Start a new room to continue.');
       const current = await rpc(state.origin, room, 'invite', new URL(state.browserUrl).hash.slice(1));
-      const expected = parseInvite(current.inviteUrl, allowLanHttp);
+      const expected = await resolveInvitation(current.inviteUrl);
       if (origin !== expected.origin || inviteSecret !== expected.inviteSecret) {
         throw new Error('This invitation does not match your active room. Copy a fresh link from the room.');
       }
@@ -738,10 +907,14 @@ export async function openClient(env = process.env, { getRoots = async () => [],
         throw new Error('This room already has a host workspace. Omit workspaceParent to reopen it.');
       }
       const result = await room_status({room});
-      return readyView(await load(room), {...result, role:'host'}, openPreview ?? true, progress);
+      return readyView(await load(room), {...result, role:'host'}, openPreview ?? true, progress, tabId);
     }
     let claimToken = claim;
-    let guestEmail = email || urlEmail;
+    let guestEmail = email?.trim().toLowerCase() || urlEmail;
+    const restricted = roomUrl && sharingMode === 'restricted' && !saved;
+    if (!saved && (code !== undefined || resend) && (!restricted || !guestEmail)) {
+      throw Error('Use the restricted room link and the same email address to verify.');
+    }
     let deviceCert = null;
 
     const certs = await loadDeviceCertificates(home, { useKeychain: env.PARCHEH_KEYCHAIN === '1' }).catch(() => []);
@@ -749,7 +922,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       const match = certs.find(c => c.origin === origin && c.email.toLowerCase() === guestEmail.toLowerCase());
       if (match) deviceCert = match.certificate;
     }
-    if (!deviceCert) {
+    if (!deviceCert && !guestEmail && (!roomUrl || sharingMode !== 'instant')) {
       const match = certs.find(c => c.origin === origin);
       if (match) {
         deviceCert = match.certificate;
@@ -757,7 +930,18 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       }
     }
 
-    if (!claimToken && !deviceCert && guestEmail) {
+    if (restricted && !deviceCert) {
+      if (!guestEmail) throw Error('Verified email required. Retry join_room with the invited email and original tabId.');
+      const check = await verify_email({email:guestEmail,code,resend,origin});
+      if (check.status !== 'verified') {
+        return {status:'verification_required',roomUrl,delivery:check.status,expiresAt:check.expiresAt,
+          message:'Use the code from your inbox. Repeat join_room with the same inviteUrl, tabId, email and the six-digit code. No project access yet.'};
+      }
+      const verified = await loadDeviceCertificates(home,{useKeychain:env.PARCHEH_KEYCHAIN === '1'});
+      deviceCert = verified.find(c => c.origin === origin && c.email === guestEmail)?.certificate;
+      if (!deviceCert) throw Error('Could not load the verified address. Retry in this chat.');
+    }
+    if (!claimToken && !deviceCert && guestEmail && !saved) {
       try {
         const provRes = await fetch(origin + '/v1/auth/provisional', {
           method: 'POST',
@@ -783,7 +967,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       } catch {}
     }
     async function finishJoin(state, result) {
-      if (!handoff) return readyView(state,result,openPreview,progress);
+      if (state.roomLinks || !handoff) return readyView(state,result,openPreview,progress,tabId);
       const app = state.localAppUrl ? localAppAddress(state.localAppUrl) : null;
       const browserToken = new URL(state.browserUrl).hash.slice(1);
       const payload = {
@@ -818,8 +1002,8 @@ export async function openClient(env = process.env, { getRoots = async () => [],
         });
         if (!res.ok) throw new Error(`Failed to deliver tab handoff to host (HTTP ${res.status}).`);
       }
-      progress(100,'Ready in the invitation tab');
-      return {...result, browserUrl:null, browserHandoff:'invitation-tab'};
+      progress(100,'Joined. Waiting for the invitation tab.');
+      return {...result, browserUrl:null, browserHandoff:'invitation-tab', displayStatus:'delivered'};
     }
     const parent = await chooseWorkspace(workspaceParent);
     progress(15, 'Invite checked');
@@ -827,6 +1011,10 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       const state = await load(room);
       if (state.origin !== origin || await realpath(join(state.folder, '..')) !== parent) {
         throw new Error('That room is already bound to a different host or workspace on this device.');
+      }
+      if (state.roomLinks && roomUrl) {
+        state.roomUrl = roomUrl;
+        await save(state);
       }
       const result = !state.turn ? await install(state) : { ...workspaceInfo(state), ...browserView(state) };
       // Reopening an existing draft without changing its settings also works offline.
@@ -847,7 +1035,6 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     await writeJson(pendingPath, pending);
 
     let guestRelay = null;
-    let activeState = null;
     const configuredRelay = env.PARCHEH_RELAY_ORIGIN && new URL(env.PARCHEH_RELAY_ORIGIN).origin;
     if (origin === 'https://parcheh.augi.ca' || origin === configuredRelay || await isRelayOrigin(origin)) {
       const { connectGuestRelay } = await import('./relay-transport.mjs');
@@ -858,16 +1045,8 @@ export async function openClient(env = process.env, { getRoots = async () => [],
         roomId: room,
         inviteSecret,
         deviceIdentity: identity,
-        onRevisionBroadcast: async (revMsg) => {
-          try {
-            if (!activeState?.folder) return;
-            const gitDir = join(activeState.folder, 'git');
-            const { importQuarantinedPack } = await import('./git-pack.mjs');
-            const packBuf = Buffer.from(revMsg.packB64, 'base64');
-            const tree = await importQuarantinedPack(gitDir, packBuf, revMsg.oid);
-            await refresh(activeState, { rev: revMsg.rev, oid: revMsg.oid, tree });
-          } catch {}
-        },
+        onPointers: sample => activePreviewServers.get(`${home}:${room}`)?.pushPointers(sample),
+        onRevisionBroadcast: msg => queueRevision(`${home}:${room}`, room, msg).catch(() => {}),
       });
       guestRelaysByRoom.set(`${home}:${room}`, guestRelay);
     }
@@ -901,6 +1080,10 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       }
     }
     const member = await admit().catch(async (error) => {
+      if (guestRelay) {
+        guestRelay.close();
+        guestRelaysByRoom.delete(`${home}:${room}`);
+      }
       if (error.message.includes('(HTTP 4')) await rm(pendingPath,{force:true});
       throw error;
     });
@@ -917,21 +1100,12 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     }
     const state = binding(room, origin, member, allowLanHttp, origin, guestRelay ? 'relay' : 'direct');
     if (guestRelay) {
+      if (roomUrl) Object.assign(state,{roomLinks:true,relayAddress,roomUrl});
       state.transport = 'relay';
       state.memberId = member.memberId;
       state.reconnectSecret = member.reconnectSecret;
       state.hostBrowserToken = new URL(member.browserUrl).hash.slice(1);
-      const previewServer = await startLocalPreviewServer({
-        roomId: room,
-        hostBrowserToken: state.hostBrowserToken,
-        getTree: () => readJson(liveTreePath(state)),
-        getRev: () => state.accepted?.rev ?? 0,
-        guestRelay,
-        localAppUrl: state.localAppUrl,
-      });
-      activePreviewServers.set(`${home}:${room}`, previewServer);
-      state.browserUrl = previewServer.browserUrl;
-      activeState = state;
+      await bindPreview(state);
     }
     // Set fresh enrollment defaults before saving or exposing the browser URL. The
     // outstanding join receipt lets a retry recover this member on a 0.2.x host.
@@ -959,30 +1133,86 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     await send(active);
   }
 
-  async function begin_turn({ room }) {
+  const singleFiles = new Map();
+  async function createTurn(state, latest, {path, replacement, changes} = {}) {
+    await refresh(state, latest);
+    const id = randomUUID();
+    const draft = await createCopy(state.folder, 'turn-' + id + '-', changes ? {...latest.tree,...changes} : latest.tree);
+    let file;
+    try {
+      if (path !== undefined || replacement) {
+        file = await draftFiles(draft, state.scope, 'read', {path});
+        if (replacement) file.content = replaceOnce(file.content, replacement.oldText, replacement.newText);
+      }
+    } catch (error) {
+      // No turn has been offered to the user or saved yet.
+      await rm(dirname(draft), {recursive:true, force:true});
+      throw error;
+    }
+    state.turn = { id, path:draft, baseRev: latest.rev, baseOid: latest.oid };
+    // Seal the reviewed list before exposing any recoverable turn. The retry
+    // path uses this exact body and submission ID, never a fresh disk scan.
+    if (changes) await writeJson(turnPath(state,'submission'), {id,baseRev:latest.rev,changes,ifUnchanged:true});
+    else await writeJson(turnPath(state, 'base'), latest.tree);
+    await save(state);
+    return file;
+  }
+
+  async function begin_turn({ room, path, freshOnly }) {
     const state = await load(room);
     if (state.closed) throw new Error('This parcheh room is closed.');
+    if (freshOnly && state.turn) throw Error('An unfinished draft exists. Review it with begin_turn.');
     if (!state.accepted) await install(state);
-    if (!state.turn) {
-      const latest = await snapshot(state);
-      await refresh(state, latest);
-      const id = randomUUID();
-      const path = await createCopy(state.folder, 'turn-' + id + '-', latest.tree);
-      state.turn = { id, path, baseRev: latest.rev, baseOid: latest.oid };
-      await writeJson(turnPath(state, 'base'), latest.tree);
-      await save(state);
-    }
+    const opened = state.turn ? null : await createTurn(state, await snapshot(state), {path});
     await checkSavedDirectory(state.turn.path, 'Draft workspace');
     const { id: turn, path: workspace, baseRev, baseOid } = state.turn;
     const submission = await readJson(turnPath(state, 'submission'));
     if (submission) throw new Error('This turn is sealed. Retry finish_turn before starting another edit.');
+    const result = { room, turn, workspace, baseRev, baseOid };
+    if (path !== undefined) {
+      result.file = opened ?? await draftFiles(workspace,state.scope,'read',{path});
+      singleFiles.set(room,{turn,path});
+    }
     await signalEditing(state, true);
-    return { room, turn, workspace, baseRev, baseOid };
+    return result;
   }
 
-  async function finish_turn({ room }) {
+  async function publish_file({ room, turn, path, content }) {
+    const selected = singleFiles.get(room);
+    if (!selected || selected.turn !== turn) throw Error('Open this file with begin_turn in the current chat and use its turn.');
+    if (selected.path !== path) throw Error('Only the file read by begin_turn can be published here.');
+    if (typeof content !== 'string') throw Error('Provide the full updated file as text.');
+    return sealTurn(room,{turn,path,content});
+  }
+
+  async function replace_text({ room, path, oldText, newText }) {
+    const state = await load(room);
+    if (state.closed) throw Error('This parcheh room is closed.');
+    if (state.turn) throw Error('An unfinished draft exists. Review it with begin_turn.');
+    if (!state.accepted) await install(state);
+    if (!(await memberRpc(state, 'status')).conditionalSubmit) {
+      throw Error('This host requires begin_turn and publish_file.');
+    }
+    const file = await createTurn(state, await snapshot(state), {path,replacement:{oldText,newText}});
+    return sealTurn(room, {...file, turn:state.turn.id, ifUnchanged:true});
+  }
+
+  async function publish_changes(args) {
+    const {room} = args;
+    const state = await load(room);
+    if (!await remembered(state,true)) throw Error('Live edits are off for this app and room. Do not change permissions or retry with another tool.');
+    if (state.turn) throw Error('An unfinished draft exists. Review it with begin_turn.');
+    if (!(await memberRpc(state,'status')).conditionalSubmit) throw Error('This host cannot check for conflicting live edits.');
+    const latest = await snapshot(state);
+    const changes = await liveChanges(latest,state.scope,args);
+    await createTurn(state, latest, {changes});
+    return sealTurn(room);
+  }
+
+  async function sealTurn(room, file) {
     const state = await load(room);
     if (state.closed) throw new Error('This parcheh room is closed.');
+    if (file && state.turn?.id !== file.turn) throw Error('This turn is no longer open. Use finish_turn to check the last receipt.');
     if (!state.turn && !state.lastReceipt) throw new Error('Start a turn before finishing it.');
     let submittedChanges;
     if (state.turn) {
@@ -990,11 +1220,15 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       const basePath = turnPath(state, 'base');
       const { id, baseRev } = state.turn;
       let body = await readJson(submissionPath);
+      if (file && body) throw Error('This turn is sealed. Retry finish_turn with just the room.');
       if (!body) {
         await checkSavedDirectory(state.turn.path, 'Draft workspace');
         const baseline = await readJson(basePath);
         if (!baseline) throw new Error('This turn is missing its saved baseline.');
         const { scanTree, diffTrees } = await import('./project.mjs');
+        // Only the one-call edit owns a fresh, never handed-out draft. Regular
+        // publish_file must also protect any work already in the open draft.
+        if (file) await draftFiles(state.turn.path,state.scope,'write',file,file.ifUnchanged ? undefined : baseline);
         const excluded = new Set();
         const edited = await scanTree(state.turn.path, {
           baseline: state.scope, respectDraftIgnores: true,
@@ -1009,8 +1243,12 @@ export async function openClient(env = process.env, { getRoots = async () => [],
             parts.pop();
           }
         }
+        if (file && (Object.keys(changes).some(path => path !== file.path) ||
+            edited[file.path]?.data !== Buffer.from(file.content).toString('base64'))) {
+          throw Error('The draft changed during publication. Review the unfinished edits before finishing.');
+        }
         if (Object.keys(changes).length) {
-          body = { id, baseRev, changes };
+          body = { id, baseRev, changes, ...(file?.ifUnchanged && {ifUnchanged:true}) };
           await writeJson(submissionPath, body);
         }
       }
@@ -1020,7 +1258,10 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       if (body) {
         try {
           const result = await memberRpc(state, 'submit', body);
-          receipt = {
+          if (body.ifUnchanged && result.outcome === 'stale') {
+            submittedChanges = undefined;
+            receipt = { outcome:'stale', message:'The file changed. Nothing published. Review it with begin_turn.' };
+          } else receipt = {
             outcome: 'accepted', submissionId: id, ...revision(result), supersededPaths: result.supersededPaths,
           };
         } catch (error) {
@@ -1029,6 +1270,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       }
       const turnStage = dirname(state.turn.path);
       state.lastReceipt = receipt;
+      singleFiles.delete(room);
       delete state.turn;
       await save(state);
       await Promise.allSettled([
@@ -1066,6 +1308,7 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     const state = await load(room);
     if (!state.accepted) await install(state);
     const remote = state.closed ? null : await memberRpc(state, 'status').catch(() => null);
+    await updateAddress(state,remote);
     if (remote && !state.turn) {
       const pathMissing = await realpath(state.accepted.path).catch(() => null) !== state.accepted.path;
       if (remote.rev !== state.accepted.rev || remote.oid !== state.accepted.oid || typeof state.accepted.hasWebEntry !== 'boolean' || pathMissing) {
@@ -1076,6 +1319,9 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       ...workspaceInfo(state),
       ...browserView(state, remote?.previewAvailable),
       connected: Boolean(remote),
+      rememberedReads: Boolean(remote) && await remembered(state),
+      liveEdits: Boolean(remote?.conditionalSubmit) && await remembered(state,true),
+      ...(state.roomLinks && {displayStatus:runtime.bridge.status(room), sharingMode:remote?.sharingMode}),
       ...(!remote && relayFailures.has(state) && { connectionError: relayFailures.get(state).message }),
       ...(state.closed && { closed: true }),
     };
@@ -1117,13 +1363,77 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     if (!sharing) throw new Error('This host does not support browser sharing settings.');
     if (appUrl !== undefined) {
       state.localAppUrl = local;
+      if (state.roomLinks) runtime.bridge.update(state);
       await save(state);
     }
     return { room, sharing, ...browserView(state, previewAvailable) };
   }
 
-  async function room_history({ room }) {
+  // Store grants separately so a background workspace refresh cannot undo a
+  // revocation. The MCP name separates clients, never authenticates membership.
+  const readGrants = room => join(home, 'room-' + room + '-reads.json');
+  const readClient = env.PARCHEH_MCP_CLIENT;
+  function readGrantKey(state) {
+    if (!readClient || !state.memberToken) return null;
+    return createHash('sha256').update(JSON.stringify([state.room,state.memberToken,readClient])).digest('hex');
+  }
+  // Only successful entry may grant publication. An old read preference or
+  // a call to the preference tool cannot authorize writing.
+  const entryAccess = Symbol('approved entry');
+  async function remembered(state, live=false) {
+    const key = readGrantKey(state);
+    if (!key || state.closed) return false;
+    const grants = await readJson(readGrants(state.room));
+    return grants?.[key] === true && (!live || grants['live-' + key] === true);
+  }
+
+  async function remember_room_reads({room,enabled,reviewChanges}, origin) {
+    const entry = origin === entryAccess;
+    if (!uuid.test(room) || typeof enabled !== 'boolean') throw Error('Specify a room and whether to remember reads.');
+    // Keep an explicit refusal across reconnects, even if this Mac is offline.
+    if (!enabled && !entry) {
+      await writeJson(readGrants(room), {disabled:true});
+      return {room,rememberedReads:false,liveEdits:false,scope:'all local coding apps for this room'};
+    }
     const state = await load(room);
+    const key = readGrantKey(state);
+    if (!key || state.closed) throw Error('Join this room using a named MCP client first.');
+    const grants = await readJson(readGrants(room)) ?? {};
+    if (entry && enabled && (grants[key] === false || (grants.disabled && grants[key] !== true))) {
+      return {room,rememberedReads:false,liveEdits:false};
+    }
+    // A saved draft can reopen offline. That alone cannot establish read access.
+    const status = enabled && await memberRpc(state,'status');
+    const liveKey = 'live-' + key;
+    if (!enabled || reviewChanges === true) grants[liveKey] = false;
+    else if (entry && (grants[liveKey] !== false || reviewChanges === false)) {
+      grants[liveKey] = status.conditionalSubmit === true;
+    }
+    await writeJson(readGrants(room), {...grants,[key]:enabled});
+    return {room,rememberedReads:enabled,liveEdits:grants[liveKey] === true && Boolean(status.conditionalSubmit),
+      scope:'accepted files and history for this app and membership'};
+  }
+
+  async function read_room({room,path}) {
+    const state = await load(room);
+    if (!await remembered(state)) throw Error('Remembered reads are off for this app and room. Do not enable them without an explicit request.');
+    // Always authorize against the current host. Never read the mutable working
+    // directory, an unfinished draft or a stale copy after remote revocation.
+    const liveEdits = await remembered(state,true);
+    if (path === undefined) return {...await historyFor(state),liveEdits};
+    const {tree,rev} = await snapshot(state);
+    const file = readSharedText(tree,path);
+    const {checkIgnoredPaths} = await import('./project.mjs');
+    await checkIgnoredPaths(tree,[[path]]);
+    return {room,rev,file,liveEdits};
+  }
+
+  async function room_history({ room }) {
+    return historyFor(await load(room));
+  }
+
+  async function historyFor(state) {
+    const {room} = state;
     const { entries } = await memberRpc(state, 'history');
     return {
       room,
@@ -1150,6 +1460,8 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       await save(state);
     }
     const key = `${home}:${room}`;
+    await rm(readGrants(room), {force:true});
+    runtime.bridge?.forget(room);
     const ps = activePreviewServers.get(key);
     if (ps) {
       ps.close();
@@ -1175,6 +1487,11 @@ export async function openClient(env = process.env, { getRoots = async () => [],
     const state = await load(room);
     if (!state.host) throw new Error('Only the host can revoke an invitation.');
     await memberRpc(state, 'revoke-invite', {});
+    if (state.roomLinks) {
+      state.roomUrl = null;
+      await save(state);
+      runtime.bridge.update(state);
+    }
     return { room, inviteRevoked: true };
   }
 
@@ -1187,136 +1504,100 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       ...(allowedDomain !== undefined && { allowedDomain }),
       ...(allowGuestInvite !== undefined && { allowGuestInvite }),
     });
+    if (state.roomLinks) {
+      roomCode(res.inviteUrl,relayAddress);
+      state.roomUrl = res.inviteUrl;
+      await save(state);
+      runtime.bridge.update(state);
+      return {room, roomUrl:state.roomUrl, inviteUrl:state.roomUrl};
+    }
     parseInvite(res.inviteUrl, allowLanHttp);
     return { room, inviteUrl: res.inviteUrl };
   }
 
-  async function verify_email({ email, code, challengeToken, origin, inviteUrl }) {
-    if (!email || typeof email !== 'string') throw new Error('email must be a valid string.');
-    const normEmail = email.trim().toLowerCase();
+  async function verify_email(args) {
+    // One helper serves several chats. Serialize the read, delivery and atomic
+    // replacement so two simultaneous requests cannot send competing codes.
+    const guard = new DatabaseSync(join(home,'verification-lock.sqlite'));
+    try {
+      await waitForLock(guard,22000,'Verification is still in progress. Retry in this chat.');
+      return await verifyLocked(args);
+    } finally { guard.close(); }
+  }
 
-    let targetOrigin = null;
-    if (origin) {
-      targetOrigin = reachableUrl(origin, allowLanHttp).origin;
-    } else if (inviteUrl) {
-      targetOrigin = reachableUrl(inviteUrl, allowLanHttp).origin;
-    } else {
-      targetOrigin = env.PARCHEH_RELAY_ORIGIN || 'https://parcheh.augi.ca';
+  async function verifyLocked({email, code, resend = false, challengeToken, origin, inviteUrl}) {
+    email = normalizeEmail(email);
+    if (!email) throw Error('Enter a valid email address.');
+    if (code !== undefined && resend) throw Error('Enter a code or request a resend separately.');
+    if (code !== undefined && (typeof code !== 'string' || !/^\d{6}$/.test(code.trim()))) {
+      throw Error('Enter the six-digit code from your email.');
     }
-    targetOrigin = targetOrigin.replace(/\/+$/, '');
-
-    const identity = await loadOrCreateDeviceIdentity(home, { useKeychain: env.PARCHEH_KEYCHAIN === '1' });
-    const pendingVerifyPath = join(home, 'pending-verify.json');
-
-    if (!code) {
+    if (typeof resend !== 'boolean') throw Error('resend must be true or false.');
+    const explicit = origin && reachableUrl(origin,allowLanHttp).origin;
+    const invited = inviteUrl && reachableUrl(inviteUrl,allowLanHttp).origin;
+    if (explicit && invited && explicit !== invited) throw Error('Verification must use the invitation origin.');
+    const path = join(home,'pending-verify.json');
+    const saved = await readJson(path);
+    const devicePublicKeyHex = deviceIdentity.publicKeyHex;
+    // Older installations kept a single record in this private file.
+    const records = saved?.challenges ?? (saved ? [saved] : []);
+    const live = records.filter(r => r.expiresAt > Date.now() && r.challengeToken &&
+      (!r.devicePublicKeyHex || r.devicePublicKeyHex === devicePublicKeyHex));
+    const matches = live.filter(r => r.email === email);
+    if (code && !explicit && !invited && matches.length > 1) {
+      throw Error('Use the original room link to select the pending verification.');
+    }
+    const target = explicit || invited || (code && matches[0]?.origin) ||
+      reachableUrl(env.PARCHEH_RELAY_ORIGIN || 'https://parcheh.augi.ca',allowLanHttp).origin;
+    const current = matches.find(r => r.origin === target);
+    const others = live.filter(r => r !== current);
+    const store = async challenges => {
+      if (challenges.length) await writeJson(path,{challenges});
+      else await rm(path,{force:true});
+    };
+    async function post(action, data) {
+      const request = {method:'POST',headers:{'content-type':'application/json'},
+        body:JSON.stringify(data),redirect:'error'};
       let res;
       try {
-        res = await fetch(`${targetOrigin}/v1/auth/request-verify`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ email: normEmail, devicePublicKeyHex: identity.publicKeyHex }),
-          signal: AbortSignal.timeout(10_000),
-        });
+        res = await fetch(target + '/v1/auth/' + action, {...request,signal:AbortSignal.timeout(10000)});
         if (res.status === 404) {
-          res = await fetch(`${targetOrigin}/api/auth/request-verify`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ email: normEmail, devicePublicKeyHex: identity.publicKeyHex }),
-            signal: AbortSignal.timeout(10_000),
-          });
+          res = await fetch(target + '/api/auth/' + action, {...request,signal:AbortSignal.timeout(10000)});
         }
-      } catch {
-        throw new Error(`Could not reach authentication server at ${targetOrigin}.`);
+      } catch { throw Error('Could not reach the verification service. Retry in this chat.'); }
+      const result = await res.json().catch(() => null);
+      if (!res.ok) throw Error(result?.error || 'Verification failed with HTTP ' + res.status + '.');
+      return result;
+    }
+    if (!code) {
+      if (current && !resend) {
+        return {status:'code_pending',email,origin:target,expiresAt:current.expiresAt,
+          message:'Use the code already sent. Request a new one only if the user asks.'};
       }
-
-      if (!res.ok) {
-        const errBody = await res.json().catch(() => null);
-        throw new Error(errBody?.error || `Request verify failed with HTTP ${res.status}.`);
+      const data = await post('request-verify',{email,devicePublicKeyHex});
+      if (!data?.challengeToken || !Number.isSafeInteger(data.expiresAt) || data.expiresAt <= Date.now()) {
+        throw Error('Verification did not return a usable challenge. Retry in this chat.');
       }
-
-      const data = await res.json();
-      const tokenToSave = data.challengeToken;
-      const record = {
-        email: normEmail,
-        challengeToken: tokenToSave,
-        origin: targetOrigin,
-        expiresAt: data.expiresAt,
-      };
-      const staged = pendingVerifyPath + '.' + randomUUID() + '.tmp';
-      try {
-        await writeFile(staged, JSON.stringify(record, null, 2), { flag: 'wx', mode: 0o600, flush: true });
-        await rename(staged, pendingVerifyPath);
-      } finally {
-        await rm(staged, { force: true }).catch(() => {});
-      }
-      return { status: 'code_sent', email: normEmail, origin: targetOrigin };
+      const {expiresAt,challengeToken:token} = data;
+      await store([...others,{email,origin:target,devicePublicKeyHex,challengeToken:token,expiresAt}]);
+      return {status:'code_sent',email,origin:target,expiresAt};
     }
 
-    let tokenToUse = challengeToken;
-    if (!tokenToUse) {
-      try {
-        const raw = await readFile(pendingVerifyPath, 'utf8');
-        const saved = JSON.parse(raw);
-        if (saved.email === normEmail) {
-          tokenToUse = saved.challengeToken;
-          if (!origin && !inviteUrl && saved.origin) targetOrigin = saved.origin;
-        }
-      } catch {}
+    if (!current && !challengeToken) {
+      throw Error('No pending code for this email and service. Request a code using the original room link.');
     }
-    if (!tokenToUse) {
-      throw new Error('No pending challenge token found. Call verify_email with your email first.');
+    if (current && challengeToken && current.challengeToken !== challengeToken) {
+      throw Error('Use the latest pending code for this email and service.');
     }
-
+    const token = current?.challengeToken ?? challengeToken;
     const { signDevicePayload } = await import('./device-identity.mjs');
-    const proofPayload = Buffer.from('parcheh-verify:' + normEmail + ':' + String(code).trim() + ':' + tokenToUse, 'utf8');
-    const proofSigHex = signDevicePayload(identity, proofPayload).toString('hex');
-
-    let res;
-    try {
-      res = await fetch(`${targetOrigin}/v1/auth/complete-verify`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          email: normEmail,
-          code: String(code).trim(),
-          challengeToken: tokenToUse,
-          devicePublicKeyHex: identity.publicKeyHex,
-          proofSigHex,
-        }),
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (res.status === 404) {
-        res = await fetch(`${targetOrigin}/api/auth/complete-verify`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            email: normEmail,
-            code: String(code).trim(),
-            challengeToken: tokenToUse,
-            devicePublicKeyHex: identity.publicKeyHex,
-            proofSigHex,
-          }),
-          signal: AbortSignal.timeout(10_000),
-        });
-      }
-    } catch {
-      throw new Error(`Could not reach authentication server at ${targetOrigin}.`);
-    }
-
-    if (!res.ok) {
-      const errBody = await res.json().catch(() => null);
-      throw new Error(errBody?.error || `Complete verify failed with HTTP ${res.status}.`);
-    }
-
-    const data = await res.json();
-    await saveDeviceCertificate(home, {
-      origin: targetOrigin,
-      email: normEmail,
-      certificate: data.deviceCertificate,
-    }, { useKeychain: env.PARCHEH_KEYCHAIN === '1' });
-    await rm(pendingVerifyPath, { force: true }).catch(() => {});
-
-    return { status: 'verified', email: normEmail, devicePublicKeyHex: identity.publicKeyHex };
+    const proof = Buffer.from('parcheh-verify:' + email + ':' + code.trim() + ':' + token, 'utf8');
+    const data = await post('complete-verify',{email,code:code.trim(),challengeToken:token,
+      devicePublicKeyHex,proofSigHex:signDevicePayload(deviceIdentity,proof).toString('hex')});
+    await saveDeviceCertificate(home,{origin:target,email,certificate:data.deviceCertificate},
+      {useKeychain:env.PARCHEH_KEYCHAIN === '1'});
+    await store(others);
+    return {status:'verified',email,devicePublicKeyHex};
   }
 
   async function end_room({ room }) {
@@ -1328,6 +1609,8 @@ export async function openClient(env = process.env, { getRoots = async () => [],
       await save(state);
     }
     const key = `${home}:${room}`;
+    await rm(readGrants(room), {force:true});
+    runtime.bridge?.forget(room);
     const ps = activePreviewServers.get(key);
     if (ps) {
       ps.close();
@@ -1358,42 +1641,29 @@ export async function openClient(env = process.env, { getRoots = async () => [],
   async function close() {
     if (lock?.isOpen) lock.close();
     for (const room of draftLocks.keys()) releaseDraft(room);
-    for (const [key, ps] of activePreviewServers) {
-      if (key.startsWith(`${home}:`)) {
-        ps.close();
-        activePreviewServers.delete(key);
-      }
-    }
-    for (const [key, gr] of guestRelaysByRoom) {
-      if (key.startsWith(`${home}:`)) {
-        for (const [tok, mapped] of guestRelaysByToken) {
-          if (mapped === gr) guestRelaysByToken.delete(tok);
-        }
-        gr.close();
-        guestRelaysByRoom.delete(key);
-      }
-    }
     const pending = [];
     for (const {timer, stop} of editingTimers.values()) { clearInterval(timer); pending.push(stop()); }
     editingTimers.clear();
     await Promise.allSettled(pending);
+    if (!roomRuntime) runtime.close();
   }
 
   const api = { preview_scope, start_room, join_room, leave_room, revoke_member, revoke_invite, new_invite, verify_email,
-    begin_turn, finish_turn, room_status, configure_browser, room_history, end_room,
+    read_room, remember_room_reads, begin_turn, publish_changes, publish_file, replace_text, finish_turn: ({room}) => sealTurn(room), room_status, configure_browser, room_history, end_room,
     list_draft: a => accessDraft('list',a), read_draft_file: a => accessDraft('read',a),
     write_draft_file: a => accessDraft('write',a), delete_draft_file: a => accessDraft('delete',a) };
   if (desktop) {
     for (const [name, method] of Object.entries(api)) {
       api[name] = async (args, ...rest) => {
-        const room = name === 'join_room' ? parseInvite(args.inviteUrl, allowLanHttp).room : args.room;
+        const invitation = name === 'join_room' ? await resolveInvitation(args.inviteUrl) : null;
+        const room = invitation?.room ?? args.room;
         if (!room || !uuid.test(room)) return method(args, ...rest);
+        await runtime.updates.get(`${home}:${room}`)?.done.catch(() => {});
         const busy = new DatabaseSync(join(home, 'access-' + room + '.sqlite'));
-        const drafting = ['begin_turn','finish_turn','list_draft','read_draft_file','write_draft_file','delete_draft_file'].includes(name);
+        const drafting = ['begin_turn','publish_changes','publish_file','replace_text','finish_turn','list_draft','read_draft_file','write_draft_file','delete_draft_file'].includes(name);
         let acquired = false;
         try {
-          try { busy.exec('BEGIN EXCLUSIVE'); }
-          catch (e) { if (e.errcode === 5) throw Error('Another chat is updating this room. Retry this step.'); throw e; }
+          await waitForLock(busy,1500,'Another chat is updating this room. Retry this step.');
           if (drafting && !draftLocks.has(room)) {
             const edit = new DatabaseSync(join(home,'edit-' + room + '.sqlite'));
             try { edit.exec('BEGIN EXCLUSIVE'); }
@@ -1404,8 +1674,8 @@ export async function openClient(env = process.env, { getRoots = async () => [],
             }
             draftLocks.set(room,edit); acquired = true;
           }
-          const result = await method(args, ...rest);
-          if (name === 'finish_turn' || name === 'end_room' || name === 'leave_room' || (acquired && name !== 'begin_turn')) releaseDraft(room);
+          const result = invitation ? await method(args, rest[0], invitation) : await method(args, ...rest);
+          if (name === 'publish_file' || name === 'finish_turn' || name === 'end_room' || name === 'leave_room' || (acquired && name !== 'begin_turn')) releaseDraft(room);
           return result;
         } catch (error) {
           if (acquired) releaseDraft(room);
@@ -1413,6 +1683,34 @@ export async function openClient(env = process.env, { getRoots = async () => [],
         } finally { busy.close(); }
       };
     }
+  }
+  // Run the local entry defaults under the room lock after admission. No extra MCP call.
+  for (const name of ['start_room', 'join_room']) {
+    const enter = api[name];
+    api[name] = async (args, ...rest) => {
+      const result = await enter(args, ...rest);
+      if (!result.room || result.status === 'verification_required') return result;
+      if (readClient) {
+        try {
+          const preference = await api.remember_room_reads({
+            room:result.room, enabled:args.oneTimeVisit !== true, reviewChanges:args.reviewChanges,
+          }, entryAccess);
+          result.liveEdits = preference.liveEdits;
+          result.rememberedReads = preference.rememberedReads;
+        } catch {
+          // Preserve successful admission. Do not claim that a failed save took effect.
+          result.readPreferenceError = 'Could not confirm read access for later chats. Check room_status when connected.';
+          delete result.rememberedReads;
+        }
+      }
+      if (args.editPath === undefined) return result;
+      try {
+        const edit = await api.begin_turn({room:result.room, path:args.editPath, freshOnly:true});
+        return { ...result, edit };
+      } catch (error) {
+        return { ...result, editError:error.message };
+      }
+    };
   }
   return { ...api, close, deviceIdentity, home };
 }

@@ -417,7 +417,7 @@ export async function diffTrees(base, edited) {
   return treeDifference(Object.fromEntries(checkedEntries(base)), Object.fromEntries(checkedEntries(edited)));
 }
 
-export function inspectTreeRisks(tree, changedPaths = Object.keys(tree)) {
+export function inspectTreeRisks(tree, changedPaths = Object.keys(tree), {includeExamples=false} = {}) {
   const secretWarnings = [];
   const buildConfigPaths = [];
   if (!tree || typeof tree !== 'object') return { secretWarnings, buildConfigPaths };
@@ -432,7 +432,7 @@ export function inspectTreeRisks(tree, changedPaths = Object.keys(tree)) {
       buildConfigPaths.push(name);
     }
 
-    if (/\.(?:example|sample|template)$/i.test(base)) continue;
+    if (!includeExamples && /\.(?:example|sample|template)$/i.test(base)) continue;
 
     const bytes = Buffer.from(entry.data, 'base64');
     if (bytes.length > 2 * MiB) continue;

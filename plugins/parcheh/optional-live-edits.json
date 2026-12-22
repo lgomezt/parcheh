@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp(parcheh/read_room)",
+      "mcp(parcheh/publish_changes)"
+    ],
+    "ask": [
+      "mcp(parcheh/remember_room_reads)",
+      "mcp(parcheh/start_room)",
+      "mcp(parcheh/join_room)"
+    ]
+  }
+}

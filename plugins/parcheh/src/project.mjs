@@ -24,8 +24,9 @@ function identity(value, kind) {
   return value;
 }
 
-function submissionDigest(baseRev, changes, author) {
+function submissionDigest(baseRev, changes, author, ifUnchanged) {
   const hash = createHash('sha256').update(JSON.stringify([baseRev, author]));
+  if (ifUnchanged) hash.update('ifUnchanged');
   for (const change of changes) hash.update(JSON.stringify(change));
   return hash.digest('hex');
 }
@@ -150,7 +151,7 @@ function checkCandidate(base, changes) {
   checkedEntries(Object.fromEntries(candidate));
 }
 
-async function checkIgnoredPaths(baseline, changes) {
+export async function checkIgnoredPaths(baseline, changes) {
   const rules = Object.entries(baseline).filter(([name]) => isIgnoreFile(name));
   if (!rules.length) return;
   await withIgnoreRules(async (checker) => {
@@ -231,7 +232,7 @@ function history(storage) {
       return (await records(storage)).map(({ format, digest, ...entry }) => entry);
     },
 
-    async submit({ id, baseRev, changes, author }, {scopeRev=1, minimumRev=1, excluded=new Set(), originalRules}={}) {
+    async submit({ id, baseRev, changes, author, ifUnchanged }, {scopeRev=1, minimumRev=1, excluded=new Set(), originalRules}={}) {
       id = identity(id, 'submission ID');
       author = identity(author, 'author');
       if (!Number.isSafeInteger(baseRev) || baseRev < minimumRev) {
@@ -239,7 +240,7 @@ function history(storage) {
       }
       const patch = checkedEntries(changes, { changes: true });
       if (!patch.length) throw fault('INVALID_SUBMISSION', 'The submission contains no changes.');
-      const digest = submissionDigest(baseRev, patch, author);
+      const digest = submissionDigest(baseRev, patch, author, ifUnchanged);
 
       return inOrder(storage, async () => {
         for (;;) {
@@ -259,7 +260,22 @@ function history(storage) {
           if (originalRules) await checkIgnoredPaths(originalRules, patch);
           await checkIgnoredPaths(baseRev === scopeRev ? baseTree : await readTree(storage, revisions[scopeRev-1].oid), patch);
           const headTree = base.oid === head.oid ? baseTree : await readTree(storage, head.oid);
+          // Check on every retry under the same ordering as the commit.
+          if (ifUnchanged && patch.some(([name]) => !entriesEqual(
+              Object.hasOwn(baseTree,name) ? baseTree[name] : null,
+              Object.hasOwn(headTree,name) ? headTree[name] : null))) {
+            throw fault('STALE_FILE', 'The selected file changed after the edit started.');
+          }
           const { tree, supersededPaths } = overlay(baseTree, headTree, patch);
+          // A concurrent creation can also turn a file into a directory or vice versa.
+          if (ifUnchanged && supersededPaths.length) throw fault('STALE_FILE', 'A related path changed.');
+          if (ifUnchanged && head.oid !== base.oid) {
+            try { await checkIgnoredPaths(headTree, patch); }
+            catch (error) {
+              if (error.code === 'FORBIDDEN_PATH') throw fault('STALE_FILE', 'The project ignores this path now.');
+              throw error;
+            }
+          }
           const result = await publish(storage, head.oid, treeDifference(headTree, tree), {
             format: FORMAT, rev: head.rev + 1, actor: author, id, digest, baseRev,
             paths: patch.map(([name]) => name), supersededPaths,

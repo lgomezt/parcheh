@@ -1,0 +1,14 @@
+[plugins."parcheh@parcheh-pilot".mcp_servers.parcheh.tools.read_room]
+approval_mode = "approve"
+
+[plugins."parcheh@parcheh-pilot".mcp_servers.parcheh.tools.remember_room_reads]
+approval_mode = "prompt"
+
+[plugins."parcheh@parcheh-pilot".mcp_servers.parcheh.tools.start_room]
+approval_mode = "prompt"
+
+[plugins."parcheh@parcheh-pilot".mcp_servers.parcheh.tools.join_room]
+approval_mode = "prompt"
+
+[plugins."parcheh@parcheh-pilot".mcp_servers.parcheh.tools.publish_changes]
+approval_mode = "approve"

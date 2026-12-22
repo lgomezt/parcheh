@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { loadOrCreateDeviceIdentity } from './device-identity.mjs';
-import { openClient } from './client.mjs';
+import { createRoomRuntime, openClient } from './client.mjs';
 
 export function helperSocketPath(home) {
   const directPath = join(home, 'helper.sock');
@@ -48,11 +48,12 @@ export async function startHelperServer({
   const connections = new Set();
   let lastActivity = Date.now();
   let closing = false;
+  const roomRuntime = createRoomRuntime(() => { lastActivity = Date.now(); });
 
   const server = net.createServer(socket => {
     connections.add(socket);
     lastActivity = Date.now();
-    let sessionClient = null;
+    let sessionClient;
     const rootWaiters = new Map();
     let rootsSeq = 0;
 
@@ -92,12 +93,13 @@ export async function startHelperServer({
         lastActivity = Date.now();
         try {
           if (!sessionClient) {
-            sessionClient = await openClient({ ...env, ...msg.env, PARCHEH_HOME: resolvedHome }, { getRoots: socketGetRoots });
+            sessionClient = openClient({ ...env, ...msg.env, PARCHEH_HOME: resolvedHome }, { roomRuntime, getRoots: socketGetRoots })
+              .catch(error => { sessionClient = null; throw error; });
           }
           function progress(value, message) {
             socket.write(JSON.stringify({ id: msg.id, type: 'progress', value, message }) + '\n');
           }
-          const result = await sessionClient[msg.name](msg.args, progress);
+          const result = await (await sessionClient)[msg.name](msg.args, progress);
           socket.write(JSON.stringify({ id: msg.id, type: 'done', ok: true, result }) + '\n');
         } catch (error) {
           socket.write(JSON.stringify({ id: msg.id, type: 'done', ok: false, message: error.message || 'parcheh tool failed.' }) + '\n');
@@ -111,8 +113,9 @@ export async function startHelperServer({
       for (const waiter of rootWaiters.values()) waiter([]);
       rootWaiters.clear();
       if (sessionClient) {
-        await sessionClient.close().catch(() => {});
+        const pending = sessionClient;
         sessionClient = null;
+        await pending.then(client => client.close()).catch(() => {});
       }
     }
 
@@ -135,6 +138,7 @@ export async function startHelperServer({
     if (closing) return;
     closing = true;
     clearInterval(checkTimer);
+    roomRuntime.close();
     for (const socket of connections) socket.destroy();
     connections.clear();
     server.close(() => {
@@ -248,7 +252,7 @@ export async function connectHelper({ home, env = process.env, getRoots = async 
   const toolNames = [
     'preview_scope', 'start_room', 'join_room', 'leave_room', 'revoke_member', 'revoke_invite', 'new_invite',
     'verify_email',
-    'begin_turn', 'finish_turn', 'room_status', 'configure_browser', 'room_history', 'end_room',
+    'read_room', 'remember_room_reads', 'begin_turn', 'publish_changes', 'publish_file', 'replace_text', 'finish_turn', 'room_status', 'configure_browser', 'room_history', 'end_room',
     'list_draft', 'read_draft_file', 'write_draft_file', 'delete_draft_file',
   ];
 

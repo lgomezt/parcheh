@@ -232,7 +232,9 @@ export async function attachHostRelay({
 
           const welcomeData = JSON.stringify({
             groupKeyEpoch: currentEpoch,
-            groupKeyHex: currentGroupKey.toString('hex'),
+            // A successful hello proves possession of the address. The
+            // project key is only for a returning or newly admitted editor.
+            groupKeyHex: rejoinId ? currentGroupKey.toString('hex') : '',
           });
           const encWelcome = sealChaCha(hostToPeerKey, Buffer.from(welcomeData, 'utf8'));
 
@@ -248,7 +250,7 @@ export async function attachHostRelay({
             hostToPeerKey,
             peerToHostKey,
             guestEdPubHex,
-            memberId: rejoinId || null,
+            slot, memberId: rejoinId || null,
           });
           return;
         }
@@ -323,13 +325,21 @@ export async function attachHostRelay({
     });
   }
 
+  function admitted(session, memberId) {
+    if (sessions.get(session.slot) !== session) return;
+    session.memberId = memberId;
+    const payload = Buffer.from(JSON.stringify({epoch:currentEpoch, groupKeyHex:currentGroupKey.toString('hex')}));
+    const sealed = sealChaCha(session.hostToPeerKey, payload);
+    sendControlJson(session.slot, {kind:'group_key_rotate', payloadB64:sealed.toString('base64')});
+  }
+
   async function dispatchRpc(rpcReq, session) {
     const { id, endpoint, memberToken, body } = rpcReq;
     if (onRequest) {
       try {
         const result = await onRequest(endpoint, memberToken, body, session?.guestEdPubHex);
         if (endpoint === 'join' && result?.memberId) {
-          session.memberId = result.memberId;
+          admitted(session, result.memberId);
         }
         return Buffer.from(JSON.stringify({ id, status: 200, headers: {}, body: result }), 'utf8');
       } catch (err) {
@@ -367,8 +377,9 @@ export async function attachHostRelay({
         resBody = await res.text().catch(() => null);
       }
 
-      if (cleanEndpoint.startsWith('join') && resBody?.memberId) {
-        session.memberId = resBody.memberId;
+      if (res.ok && cleanEndpoint === 'live') session.lastLive = Date.now();
+      if (res.ok && cleanEndpoint === 'join' && resBody?.memberId) {
+        admitted(session, resBody.memberId);
       }
 
       return Buffer.from(JSON.stringify({
@@ -393,6 +404,17 @@ export async function attachHostRelay({
     roomId,
     hostTicket,
     expiresAt,
+    publishPointers(snapshotFor) {
+      if (ws?.readyState !== 1 || ws.bufferedAmount > 65536) return;
+      for (const [slot, session] of sessions) {
+        if (!session.memberId || !(Date.now() - session.lastLive < 4000)) continue;
+        const snapshot = snapshotFor(session.memberId);
+        if (!snapshot) continue;
+        const seq = nextSeq();
+        const payload = sealChaCha(session.hostToPeerKey, Buffer.from(JSON.stringify({seq, ...snapshot})));
+        if (payload.length <= 16384) ws.send(encodeFrame({lane:LANES.PRESENCE, slot, seq, payload}));
+      }
+    },
     async uploadPoster(pngBytes, inviteSecret) {
       if (!pngBytes || !Buffer.isBuffer(pngBytes)) return;
       const { posterKey } = deriveInviteKeys(inviteSecret, roomId);
@@ -408,14 +430,18 @@ export async function attachHostRelay({
     },
     async uploadPolicy(policy) {
       if (!policy) return;
-      await fetch(`${relayOrigin}/v1/rooms/${roomId}/policy`, {
+      const response = await fetch(`${relayOrigin}/v1/rooms/${roomId}/policy`, {
         method: 'PUT',
         headers: {
           authorization: `Bearer ${hostTicket}`,
           'content-type': 'application/json',
         },
         body: JSON.stringify(policy),
+        signal: AbortSignal.timeout(5000),
       });
+      if (Object.hasOwn(policy,'linkDigest') && (!response.ok || response.headers.get('parcheh-room-links') !== '1')) {
+        throw Error('This relay could not register the room address. Retry with a relay that supports room links.');
+      }
     },
     async broadcastRevision({ rev, oid, prevOid }) {
       const gitDir = ret.storage || storage;
@@ -458,6 +484,7 @@ export async function attachHostRelay({
         groupKeyHex: currentGroupKey.toString('hex'),
       });
       for (const [slotId, session] of sessions) {
+        if (!session.memberId) continue;
         const sealed = sealChaCha(session.hostToPeerKey, Buffer.from(rotateData, 'utf8'));
         sendControlJson(slotId, { kind: 'group_key_rotate', payloadB64: sealed.toString('base64') });
       }
@@ -503,6 +530,7 @@ function openGuestRelay({
   reconnectSecret,
   deviceIdentity,
   onRevisionBroadcast,
+  onPointers,
 }) {
   return new Promise((resolve, reject) => {
     const wsUrl = toWsUrl(relayOrigin, `/v1/connect?room=${roomId}&role=peer`);
@@ -517,6 +545,7 @@ function openGuestRelay({
     let peerToHostKey = null;
     let currentEpoch = 1;
     let currentGroupKey = null;
+    let pointerSeq = -1;
 
     const guestX = generateEphemeralX25519();
     const nonce = randomBytes(16).toString('hex');
@@ -603,6 +632,15 @@ function openGuestRelay({
       const decoded = decodeFrame(raw);
       if (decoded.error) return;
 
+      if (handshakeDone && decoded.lane === LANES.PRESENCE && decoded.slot === 0 && onPointers) {
+        try {
+          const snapshot = JSON.parse(openChaCha(hostToPeerKey, decoded.payload).toString('utf8'));
+          if (snapshot.seq !== decoded.seq || snapshot.seq <= pointerSeq || !Array.isArray(snapshot.pointers)) return;
+          pointerSeq = snapshot.seq;
+          onPointers(snapshot);
+        } catch { /* Invalid or stale cursor frames are expendable. */ }
+        return;
+      }
       if (!handshakeDone && decoded.lane === LANES.SYSTEM) {
         let notice;
         try { notice = JSON.parse(decoded.payload.toString('utf8')); } catch { return; }
@@ -659,7 +697,7 @@ function openGuestRelay({
           }
 
           currentEpoch = welcomeObj.groupKeyEpoch;
-          currentGroupKey = Buffer.from(welcomeObj.groupKeyHex, 'hex');
+          currentGroupKey = welcomeObj.groupKeyHex ? Buffer.from(welcomeObj.groupKeyHex, 'hex') : null;
           clearTimeout(deadline);
           handshakeDone = true;
 

@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { extname } from 'node:path';
 
 const mediaTypes = new Map(Object.entries({
@@ -45,7 +46,22 @@ export function projectAsset(tree, encodedPath) {
   return { type, data: tree[name].data };
 }
 
-export function projectAssetPolicy(origin, prefix) {
+function ancestors(embed) {
+  return embed ? new URL(embed.outer).origin + ' ' + new URL(embed.bridge).origin : '';
+}
+
+export async function embeddedShell(res, policy, embed) {
+  const html = await readFile(new URL('../web/v2/project.html',import.meta.url),'utf8');
+  const allowed = ancestors(embed);
+  res.removeHeader('x-frame-options');
+  res.writeHead(200, {
+    'content-type':'text/html; charset=utf-8',
+    'content-security-policy':policy.replace("frame-ancestors 'none'",'frame-ancestors ' + allowed),
+  });
+  res.end(html.replace('</head>', `<meta name="bridge" content="${new URL(embed.bridge).origin}" data-outer="${new URL(embed.outer).origin}"></head>`));
+}
+
+export function projectAssetPolicy(origin, prefix, embed) {
   const ipv6 = new URL(origin).hostname.startsWith('[');
   const files = ipv6 ? "'self'" : origin + prefix;
   const scripts = ipv6 ? files : files + ' ' + origin + '/app-bridge.mjs';
@@ -57,7 +73,7 @@ export function projectAssetPolicy(origin, prefix) {
     `img-src data: blob: ${files}`,
     `font-src data: ${files}`,
     `connect-src ${files}`,
-    "frame-ancestors 'self'",
+    "frame-ancestors 'self'" + (embed ? ' ' + ancestors(embed) : ''),
     "base-uri 'none'",
     "form-action 'none'",
   ].join('; ');

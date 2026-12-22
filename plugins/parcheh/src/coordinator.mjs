@@ -19,6 +19,7 @@ export function openCoordinator(dbPath, {
   allowedEmails: initAllowedEmails = null,
   allowedDomain: initAllowedDomain = null,
   allowGuestInvite = true,
+  allowOwnerOnly = false,
 } = {}) {
   if (!existsSync(dbPath)) {
     writeFileSync(dbPath, '', { flag: 'wx', mode: 0o600 });
@@ -320,7 +321,7 @@ export function openCoordinator(dbPath, {
     }
     const updatedAllowedEmails = allowedEmails !== undefined ? allowedEmails : currentMeta?.allowedEmails;
     const updatedAllowedDomain = allowedDomain !== undefined ? allowedDomain : currentMeta?.allowedDomain;
-    if (updatedSharingMode === 'restricted' && !updatedAllowedEmails && !updatedAllowedDomain) {
+    if (!allowOwnerOnly && updatedSharingMode === 'restricted' && !updatedAllowedEmails && !updatedAllowedDomain) {
       throw Object.assign(new Error('Restricted rooms require allowedEmails or allowedDomain.'), { status: 400 });
     }
     let updatedAllowGuestInvite = allowGuestInvite !== undefined ? (allowGuestInvite ? 1 : 0) : currentMeta?.allowGuestInvite;

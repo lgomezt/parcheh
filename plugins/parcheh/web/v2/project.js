@@ -3,6 +3,17 @@ import { sharedAction, validCoordinates } from './app-bridge.mjs';
 
 const room = /^\/view\/([a-z0-9-]+)$/.exec(location.pathname)?.[1];
 if (room) openProject(room);
+const embed = document.querySelector('meta[name=bridge]');
+const embeddedRoom = /^\/embed\/([a-z0-9-]+)$/.exec(location.pathname)?.[1];
+if (embeddedRoom && embed) {
+  window.addEventListener('message', function attach(event) {
+    if (event.source !== parent || event.origin !== embed.content || event.data?.type !== 'parcheh:attach') return;
+    window.removeEventListener('message', attach);
+    const app = localApp(event.data.app);
+    if (app) app.searchParams.set('roomOrigin',location.origin);
+    openProject(embeddedRoom, {token:event.data.token,app});
+  });
+}
 
 function localApp(value) {
   try {
@@ -47,10 +58,21 @@ function browserSettings(room) {
   return { token, app };
 }
 
-function openProject(roomId) {
-  const { token, app } = browserSettings(roomId);
+function openProject(roomId, settings) {
+  const { token, app } = settings || browserSettings(roomId);
   if (!token) return;
-  mountInvite(roomId,token).catch(() => {});
+  const invite = mountInvite(roomId,token,settings && embed.dataset.outer).catch(() => {});
+  let reported;
+  function reportRender(source, roomUrl) {
+    if (!settings || document.hidden || source !== bridge) return;
+    if (reported && reported.source === source && reported.title === document.title && reported.roomUrl === roomUrl) return;
+    requestAnimationFrame(() => {
+      if (document.hidden || source !== bridge) return;
+      reported = {source, title:document.title, roomUrl};
+      invite.then(update => update?.(roomUrl));
+      parent.postMessage({type:source ? 'parcheh:render' : 'parcheh:loaded', title:document.title, roomUrl},embed.content);
+    });
+  }
   const frame = document.querySelector('iframe');
   const api = `/api/rooms/${encodeURIComponent(roomId)}`;
   let project;
@@ -228,31 +250,34 @@ function openProject(roomId) {
       sourceMessage.setAttribute('role','status');
       sourceMessage.textContent = 'You’re in the room. Invite a friend or ask your coding agent to build something. Your preview will appear here.';
       document.title = 'Your room · parcheh';
-      sourceMessage.style.cssText = 'position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:min(85%,28rem);margin:0;text-align:center;font:1.2rem/1.5 system-ui;color:#254175';
+      sourceMessage.style.cssText = 'pointer-events:none;position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:min(85%,28rem);margin:0;text-align:center;font:1.2rem/1.5 system-ui;color:#254175';
       document.body.append(sourceMessage);
     } else if (url && sourceMessage) {
       sourceMessage.remove();
       sourceMessage = undefined;
     }
-    if (navigation?.href === url?.href) return;
+    // An empty room has the same sandbox and cursor bridge as a project.
+    // It never adds a placeholder file or revision to the shared workspace.
+    const href = url?.href ?? 'about:srcdoc';
+    if (navigation?.href === href) return;
     detach();
-    document.title = '';
-    frame.title = 'Project';
-    if (!url) {
-      navigation = undefined;
-      frame.removeAttribute('src');
-      return;
-    }
-
+    document.title = url ? '' : 'Your room · parcheh';
+    frame.title = url ? 'Project' : 'Room canvas';
     navigation = {
-      href: url.href,
+      href,
       origin: app ? url.origin : 'null',
-      projectDirectory: app ? null : new URL('.', url).pathname,
+      projectDirectory: !url || app ? null : new URL('.', url).pathname,
       challenge: null,
       bridgeToken: bridgeToken || null,
     };
     frame.setAttribute('sandbox', app ? 'allow-scripts allow-same-origin allow-forms' : 'allow-scripts');
-    frame.src = url.href;
+    if (url) {
+      frame.src = url.href;
+      frame.removeAttribute('srcdoc');
+    } else {
+      frame.removeAttribute('src');
+      frame.srcdoc = '<!doctype html><title>Your room · parcheh</title><style>html,body{height:100%;margin:0;background:white}</style><body data-parcheh-stage><script type="module" src="/app-bridge.mjs"></script>';
+    }
   }
 
   function probe() {
@@ -562,6 +587,11 @@ function openProject(roomId) {
         updateProject(await request('config'));
       } else if (source && source === bridge) {
         more = await applyLive(source, state);
+        reportRender(source,state.roomUrl);
+      } else if (app && !bridge && navigation?.challenge) {
+        // An ordinary development server can load without the optional
+        // project bridge. Reveal the frame without claiming a live surface.
+        reportRender(undefined,state.roomUrl);
       }
     } catch (error) {
       stopped = [401, 403, 404, 410].includes(error.cause);

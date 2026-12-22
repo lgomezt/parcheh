@@ -1,3 +1,4 @@
+import { codeDigest, newRoomCode } from './room-link.mjs';
 import http from 'node:http';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { constants, mkdirSync } from 'node:fs';
@@ -8,7 +9,7 @@ import { openDocumentStore } from './document-store.mjs';
 import { openCoordinator } from './coordinator.mjs';
 import { lockProject, prepareProject } from './project-continuity.mjs';
 import { createHistory, scanTree } from './project.mjs';
-import { projectAsset, projectAssetBytes, projectAssetPolicy } from './project-assets.mjs';
+import { embeddedShell, projectAsset, projectAssetBytes, projectAssetPolicy } from './project-assets.mjs';
 import { invalidDisplayName, normalizeDisplayName } from './display-name.mjs';
 import {
   verifyAuthToken,
@@ -179,7 +180,7 @@ async function serveHost(options, lock, continuation) {
   let {
     source, storage, displayName, deferPublish = false, bind = '127.0.0.1', port = 0, publicOrigin,
     maxMembers = Number(process.env.PARCHEH_MAX_MEMBERS) || 64, relayOrigin, deviceIdentity, continuityHome,
-    allowGuestInvite,
+    roomLinks = false, bridgeOrigin, allowGuestInvite,
     sharingMode = 'instant',
     allowedEmails = null,
     allowedDomain = null,
@@ -190,7 +191,7 @@ async function serveHost(options, lock, continuation) {
   if (sharingMode !== undefined && !['instant', 'email', 'restricted'].includes(sharingMode)) {
     throw new Error("sharingMode must be 'instant', 'email', or 'restricted'.");
   }
-  if (sharingMode === 'restricted' && !allowedEmails && !allowedDomain) {
+  if (!roomLinks && sharingMode === 'restricted' && !allowedEmails && !allowedDomain) {
     throw new Error('Restricted rooms require allowedEmails or allowedDomain.');
   }
   if (allowGuestInvite === undefined) {
@@ -201,6 +202,7 @@ async function serveHost(options, lock, continuation) {
   const hostIdentity = deviceIdentity || await loadOrCreateDeviceIdentity(continuityHome || dirname(storage));
 
   const effectiveRelayOrigin = relayOrigin || (process.env.PARCHEH_RELAY_ORIGIN || '').trim() || null;
+  const embed = roomLinks && {outer:effectiveRelayOrigin, bridge:bridgeOrigin};
   if (effectiveRelayOrigin) {
     bind = '127.0.0.1';
     publicOrigin = undefined;
@@ -251,7 +253,8 @@ async function serveHost(options, lock, continuation) {
   const scopeRules=Object.fromEntries(Object.entries(tree).filter(([path])=>path.split('/').at(-1)==='.gitignore'));
   let roomId = randomUUID();
   const inviteLifetime = 8 * 60 * 60 * 1000;
-  let inviteSecret = token(), expires = Date.now() + inviteLifetime;
+  const invitation = roomLinks ? newRoomCode : token;
+  let inviteSecret = invitation(), expires = Date.now() + inviteLifetime;
 
   let coordinator;
   const roomReconnectSecret = randomBytes(32);
@@ -294,6 +297,7 @@ async function serveHost(options, lock, continuation) {
     maxMembers,
     inviteSecret,
     inviteExpires: expires,
+    allowOwnerOnly: roomLinks,
     allowGuestInvite,
     sharingMode,
     allowedEmails,
@@ -303,12 +307,14 @@ async function serveHost(options, lock, continuation) {
   const syncRelayPolicy = async () => {
     if (relayTransport?.uploadPolicy) {
       await relayTransport.uploadPolicy({
+        ...(roomLinks && {linkDigest:coordinator.isInviteRevoked() ? null : codeDigest(inviteSecret)}),
         sharingMode: coordinator.sharingMode(),
         ...(coordinator.domainHint() && { domainHint: coordinator.domainHint() }),
-      }).catch(() => {});
+      }).catch(error => { if (roomLinks) throw error; });
     }
   };
-  await syncRelayPolicy();
+  try { await syncRelayPolicy(); }
+  catch (error) { relayTransport?.closeRelayRoom(); coordinator.close(); throw error; }
 
   const envTrustedKeys = (process.env.PARCHEH_TRUSTED_AUTH_PUBKEY || '')
     .split(',')
@@ -344,9 +350,10 @@ async function serveHost(options, lock, continuation) {
   const pointers=new Map(), lastSeen=new Map(), actions=[];
   const sharingByMember=new Map(), editing=new Map(), joinReceipts=new Map();
   const handoffs = new Map();
-  const inviteUrl = () => (effectiveRelayOrigin ? effectiveRelayOrigin : baseUrl) + '/r/' + roomId + '#' + inviteSecret;
+  const inviteUrl = () => roomLinks ? effectiveRelayOrigin + '/room/' + inviteSecret : (effectiveRelayOrigin ? effectiveRelayOrigin : baseUrl) + '/r/' + roomId + '#' + inviteSecret;
+  const publicAddressFields = () => roomLinks ? {roomUrl:coordinator.isInviteRevoked() ? null : inviteUrl()} : {};
   async function syncPoster() {
-    if (!relayTransport) return;
+    if (!relayTransport || roomLinks) return;
     const preview = invitePreviewBytes(current.tree, config?.invitePreview);
     if (preview) {
       await relayTransport.uploadPoster(preview, inviteSecret).catch(() => {});
@@ -359,8 +366,10 @@ async function serveHost(options, lock, continuation) {
       && now-p.at < POINTER_TIMEOUT && now-(lastSeen.get(p.memberId) ?? 0) < PEER_TIMEOUT)
       .map(({at, ...pointer}) => pointer);
   }
-  function publishPointers() {
-    for (const client of pointerStreams) client.send();
+  function publishPointers(heartbeat = false) {
+    for (const client of pointerStreams) client.send(heartbeat);
+    relayTransport?.publishPointers(id => sharingByMember.has(id)
+      ? {rev:current.rev, pointers:visiblePointers({id})} : null);
   }
   function cleanupMemberPresence(memberId) {
     pointers.delete(memberId);
@@ -498,10 +507,13 @@ async function serveHost(options, lock, continuation) {
         res.removeHeader('x-frame-options');
         res.writeHead(200,{
           'content-type':file.type,
-          'content-security-policy':projectAssetPolicy(origin,prefix),
+          'content-security-policy':projectAssetPolicy(origin,prefix,embed),
           'access-control-allow-origin':'*',
         });
         return res.end(projectAssetBytes(file));
+      }
+      if (embed && req.method === 'GET' && path === '/embed/' + roomId && req.headers['sec-fetch-dest'] === 'iframe') {
+        return await embeddedShell(res, shellPolicy, embed);
       }
       const isTopLevelShellNavigation = req.method === 'GET' &&
         (path === '/r/' + roomId || path === '/view/' + roomId) &&
@@ -519,7 +531,7 @@ async function serveHost(options, lock, continuation) {
       }
       if (req.method === 'GET' && /^\/api\/rooms\/[^/]+\/invite-preview$/.test(path)) {
         const secret = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1];
-        if (path !== '/api/rooms/' + roomId + '/invite-preview' ||
+        if (roomLinks || path !== '/api/rooms/' + roomId + '/invite-preview' ||
             !coordinator.checkInvite(secret)) throw fail(403,'Invalid or expired invitation.');
         const preview = invitePreviewBytes(current.tree, config?.invitePreview);
         if (!preview) return res.writeHead(204).end();
@@ -748,7 +760,7 @@ async function serveHost(options, lock, continuation) {
       if (req.method==='GET') {
         if(route==='snapshot') {
           holdResponse(res,currentBytes);
-          return json(current);
+          return json({...current,...publicAddressFields()});
         }
         if(route==='scope') return json({tree:scopeRules});
         if(route==='history') {
@@ -759,7 +771,7 @@ async function serveHost(options, lock, continuation) {
         }
         const settings=sharingByMember.get(grant.member.id);
         if(route==='invite') {
-          if (!coordinator.canMemberInvite(grant.member.id)) throw fail(403, 'Only the host can share invitations for this room.');
+          if (!roomLinks && !coordinator.canMemberInvite(grant.member.id)) throw fail(403, 'Only the host can share invitations for this room.');
           if (coordinator.isInviteRevoked()) throw fail(403, 'Invitation has been revoked.');
           return json({inviteUrl:inviteUrl()});
         }
@@ -770,6 +782,8 @@ async function serveHost(options, lock, continuation) {
           return json(documentStore().read(doc.id,Number(cursor)));
         }
         if(route==='status') return json({
+          conditionalSubmit:true,
+          ...publicAddressFields(), ...(roomLinks && {sharingMode:coordinator.sharingMode()}),
           roomId,rev:current.rev,oid:current.oid,members:coordinator.activeMembers(),previewAvailable:!!entryUrl(),
           browserMode:entryUrl() ? 'project' : 'source-only',sharing:settings.sharing,
         });
@@ -784,6 +798,7 @@ async function serveHost(options, lock, continuation) {
           const activeMembers = coordinator.activeMembers();
           const peers=activeMembers.filter(m=>m.id!==grant.member.id && now-(lastSeen.get(m.id)??0)<PEER_TIMEOUT);
           return json({
+            ...publicAddressFields(),
             rev:current.rev,self:grant.member,peers,...settings,actionSeq:sequence,
             documentHead:settings.sharing.actions && config?.document ? documentStore().head(config.document.id) : 0,
             editing:activeMembers.filter(m=>editing.has(m.id)).map(m=>({memberId:m.id,name:m.name})),
@@ -802,11 +817,12 @@ async function serveHost(options, lock, continuation) {
         if (grant.member.id !== coordinator.getHostMemberId()) throw fail(403,'Only the host can renew an invitation.');
         fields(await jsonBody(req),[]);
         if (Date.now() > expires || coordinator.isInviteRevoked()) {
-          inviteSecret = token();
+          inviteSecret = invitation();
           expires = Date.now() + inviteLifetime;
           coordinator.newInvite(grant.member.id, inviteSecret, expires);
           await syncPoster();
         }
+        if (roomLinks) await syncRelayPolicy();
         return json({inviteUrl:inviteUrl()});
       }
       if(req.method==='POST' && route==='close'){
@@ -840,12 +856,13 @@ async function serveHost(options, lock, continuation) {
         let result;
         try { result = coordinator.revokeInvite(grant.member.id); }
         catch (e) { throw fail(e.status || 400, e.message); }
+        if (roomLinks) await syncRelayPolicy();
         return json(result);
       }
       if(req.method==='POST' && route==='new-invite'){
         const body = await jsonBody(req);
         fields(body,[],['sharingMode','allowedEmails','allowedDomain','allowGuestInvite']);
-        const nextSecret = token();
+        const nextSecret = invitation();
         const nextExpires = Date.now() + inviteLifetime;
         try {
           coordinator.newInvite(grant.member.id, nextSecret, nextExpires, {
@@ -896,7 +913,8 @@ async function serveHost(options, lock, continuation) {
       if (req.method === 'POST' && route === 'pack') {
         const msg = await jsonBody(req, 16384);
         fields(msg, [], ['wantOid', 'haveOids']);
-        const targetOid = msg.wantOid ?? current.oid;
+        const requested = current;
+        const targetOid = msg.wantOid ?? requested.oid;
         if (typeof targetOid !== 'string' || !/^[0-9a-f]{40}$/.test(targetOid)) {
           throw fail(400, 'Invalid wantOid.');
         }
@@ -914,18 +932,22 @@ async function serveHost(options, lock, continuation) {
           });
           return res.end(packBuf);
         }
-        return json({ rev: current.rev, oid: current.oid, packBase64: packBuf.toString('base64') });
+        return json({ ...publicAddressFields(), rev: requested.rev, oid: requested.oid, packBase64: packBuf.toString('base64') });
       }
       if(req.method==='POST' && route==='submit'){
         const length=Number(req.headers['content-length'] ?? MAX_SUBMIT_BYTES);
         if(length>MAX_SUBMIT_BYTES) throw fail(413,'Message exceeds limit.');
         const release=reserveBulk(length);
         try {
-          const msg=await jsonBody(req,MAX_SUBMIT_BYTES); fields(msg,['id','baseRev','changes']);
+          const msg=await jsonBody(req,MAX_SUBMIT_BYTES); fields(msg,['id','baseRev','changes'],['ifUnchanged']);
+          if(msg.ifUnchanged!==undefined && msg.ifUnchanged!==true) throw fail(400,'Invalid submission condition.');
           if(typeof msg.id!=='string'||msg.id.length>100||!msg.id||!Number.isSafeInteger(msg.baseRev)||msg.baseRev<1) throw fail(400,'Invalid submission.');
           let receipt;
           try { receipt=await history.submit({...msg,author:grant.member.name},{scopeRev, minimumRev:floor, excluded:continuation?.excluded, originalRules:continuation?.originalRules}); }
-          catch { throw fail(409,'Submission rejected. Check the base, changed paths, and submission ID.'); }
+          catch (error) {
+            if(msg.ifUnchanged && error.code==='STALE_FILE') return json({outcome:'stale'});
+            throw fail(409,'Submission rejected. Check the base, changed paths, and submission ID.');
+          }
           coordinator.recordRevision({ rev: receipt.rev, oid: receipt.oid, actor: grant.member.name, submissionId: msg.id });
           if(receipt.rev>current.rev){
             const priorOid = current.oid;
@@ -978,7 +1000,7 @@ async function serveHost(options, lock, continuation) {
     throw error;
   }
   const owner=addMember(hostName);
-  const pointerHeartbeat=setInterval(()=>{ for(const client of pointerStreams) client.send(true); },1000);
+  const pointerHeartbeat=setInterval(()=>publishPointers(true),1000);
   pointerHeartbeat.unref();
   const expiryTimer=setTimeout(()=>close(),8*60*60*1000);
   expiryTimer.unref();

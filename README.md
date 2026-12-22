@@ -88,7 +88,9 @@ For **Copilot CLI**, use the same shell.
 copilot mcp add parcheh --env PARCHEH_DESKTOP=1 --env PARCHEH_ALLOW_LAN_HTTP=1 --env PARCHEH_RELAY_ORIGIN=https://parcheh.augi.ca -- /bin/sh "$LAUNCHER"
 ```
 
-For **VS Code**, merge this entry under `servers.parcheh` in the user’s `mcp.json`. For **Cursor**, use `mcpServers.parcheh` in `~/.cursor/mcp.json`. Replace the placeholder with the absolute launcher path. Preserve other entries.
+For [Copilot in VS Code](https://code.visualstudio.com/docs/agents/reference/mcp-configuration), use `mcpServers.parcheh` in the user's Copilot `mcp-config.json`. Reuse an existing CLI registration if the two share that file. The older Local harness uses `servers.parcheh` in `mcp.json`. For [Cursor or Grok Build](https://docs.grok.com/build/agents-window/mcp), use `mcpServers.parcheh` in the app's personal `mcp.json`. For [Muse Code](https://dev.meta.ai/docs/muse-code/extending), use `mcp_servers.parcheh` in settings and replace `"type": "stdio"` with `"transport": "stdio", "mode": "optional"`. Keep [Muse chat](https://platform.muse.ai/docs) and [Grok Bot](https://docs.grok.com/grok-bot/mcp) separate from local coding sessions. Confirm a local launcher is available before attempting setup.
+
+Replace the placeholder with the absolute launcher path. Preserve other entries. Leave approval settings unchanged.
 
 ```json
 {
@@ -107,7 +109,7 @@ For **VS Code**, merge this entry under `servers.parcheh` in the user’s `mcp.j
 
 Refresh the target chat and confirm it can see `start_room`, `join_room`, `room_status`, `begin_turn` and `finish_turn`. If a reload is required, handle it or ask for that one action. Never create a room or share files just to test installation.
 
-If they sent an invitation, call `join_room` directly. Open the returned `browserUrl` privately. For a new room, open the host’s `browserUrl` and share only `inviteUrl`. If they only requested installation, check relay health below before saying they’re ready. If the check fails, follow recovery and skip the success message.
+If they sent an invitation, call `join_room` directly. Pass a supplied `tabId` separately. Start and join cover shared reads and completed text edits for this app and membership on this Mac. Do not ask the user to type a permission command. Set `oneTimeVisit` only if requested. Respect a prior opt-out and keep the app’s approval settings unchanged. For ordinary edits omit `editPath` and use `read_room` as needed. When `liveEdits` is true, send the completed requested change once with `publish_changes`. Respect a refusal. Leave unfinished drafts alone. For older clients or reviewed changes use the usual draft tools. If the tool returns `roomUrl`, show that address once in chat and let the helper handle the browser. Only a visible display status confirms the tab is showing the project. For legacy invitations, keep `browserUrl` private and share only `inviteUrl`. If they only requested installation, check relay health below before saying they’re ready. If the check fails, follow recovery and skip the success message.
 
 > You’re all set 🍀 Want to start a room or join one?
 
@@ -126,3 +128,11 @@ Keep these steps in your tools. Preserve the original request and invitation. Ne
 1. Ask your agent to start a parcheh room.
 2. Share the invitation. Keep your personal preview link private.
 3. Your collaborator can open the invitation or paste it straight into their coding app and ask to join.
+
+## Try a live edit
+
+On Apple silicon Macs, update the plugin in both coding apps and open fresh chats. Ask one agent to start an empty parcheh room. Share the invitation from chat and keep the host Mac awake. Join in the other app and ask it to make a page with a blue button. Ask the first agent to turn it green. Check that both previews update. Keep personal preview links private.
+
+**Approvals in 0.3.4.** Approving Start or Join lets this app on this Mac read shared files and history and publish completed text edits for your membership. Your coding app decides when to prompt. Existing settings stay unchanged. To reduce repeat prompts, review the optional preset for [Codex marketplace](https://github.com/lgomezt/parcheh/blob/main/plugins/parcheh/optional-live-edits.toml) or [Antigravity CLI](https://github.com/lgomezt/parcheh/blob/main/plugins/parcheh/optional-live-edits.json). Merge only those entries into the matching registration if you choose. Keep stricter policies. The preset asks at entry and allows only `read_room` and `publish_changes` without repeated approval. Remove the added entries to undo it.
+
+You can ask your agent to review each change or visit just once. Leaving or ending the room clears remembered access. The agent shares completed text changes, keeps unfinished drafts private and stops if a target has changed. Deletions, larger edits, binary files and flagged changes use the ordinary review flow. Private rooms still require verification.

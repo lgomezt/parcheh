@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { projectAsset, projectAssetBytes, projectAssetPolicy } from './project-assets.mjs';
+import { embeddedShell, projectAsset, projectAssetBytes, projectAssetPolicy } from './project-assets.mjs';
 
 function sameSecret(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -43,40 +43,22 @@ async function jsonBody(req, limit = 4096) {
   }
 }
 
-export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTree, getRev, guestRelay, localAppUrl }) {
+export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTree, initialRev, guestRelay, onActivity, embed, synchronize }) {
   const localBrowserToken = randomBytes(32).toString('base64url');
-  let currentRev = getRev();
+  let currentRev = initialRev;
   let assetToken = randomBytes(32).toString('base64url');
 
   function assetPrefix() {
-    const rev = getRev();
-    if (rev !== currentRev) {
-      currentRev = rev;
-      assetToken = randomBytes(32).toString('base64url');
-    }
     return `/project-assets/${roomId}/${assetToken}/${currentRev}/`;
   }
 
   const pointerStreams = new Set();
-  let pointerPollTimer = null;
-  let lastPointersJson = null;
-
-  async function pollPointers() {
-    if (pointerStreams.size === 0) return;
-    try {
-      const live = await guestRelay.rpc('live', hostBrowserToken);
-      const snapshot = JSON.stringify({ rev: getRev(), pointers: live?.pointers || [] });
-      lastPointersJson = snapshot;
-      for (const res of pointerStreams) {
-        if (!res.destroyed) res.write(snapshot + '\n');
-      }
-    } catch {}
-  }
-
-  function ensurePointerPoll() {
-    if (!pointerPollTimer) {
-      pointerPollTimer = setInterval(pollPointers, 800);
-      pointerPollTimer.unref?.();
+  function pushPointers({rev, pointers}) {
+    if (rev !== currentRev || !pointerStreams.size) return;
+    const line = JSON.stringify({rev, pointers}) + '\n';
+    for (const stream of pointerStreams) {
+      if (stream.blocked) stream.latest = line;
+      else stream.send(line);
     }
   }
 
@@ -97,6 +79,9 @@ export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTre
       const path = parsedUrl.pathname;
 
       const isAsset = path === '/app-bridge.mjs' || path.startsWith('/project-assets/');
+      if (embed && req.method === 'GET' && path === '/embed/' + roomId && req.headers['sec-fetch-dest'] === 'iframe') {
+        return await embeddedShell(res, shellPolicy, embed);
+      }
       const isTopLevelViewNavigation = req.method === 'GET' &&
         path === '/view/' + roomId &&
         req.headers['sec-fetch-mode'] === 'navigate' &&
@@ -154,7 +139,7 @@ export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTre
             res.removeHeader('x-frame-options');
             res.writeHead(200, {
               'content-type': file.type,
-              'content-security-policy': projectAssetPolicy(`http://127.0.0.1:${port}`, prefix),
+              'content-security-policy': projectAssetPolicy(`http://127.0.0.1:${port}`, prefix, embed),
               'access-control-allow-origin': '*',
             });
             return res.end(projectAssetBytes(file));
@@ -172,6 +157,7 @@ export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTre
           return res.end('Room credential required.');
         }
 
+        onActivity();
         const routeWithQuery = req.url.slice(apiPrefix.length);
         const route = path.slice(apiPrefix.length);
 
@@ -180,34 +166,28 @@ export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTre
             'content-type': 'application/x-ndjson',
             'x-accel-buffering': 'no',
           });
-          pointerStreams.add(res);
-          ensurePointerPoll();
-          try {
-            const live = await guestRelay.rpc('live', hostBrowserToken);
-            const snapshot = JSON.stringify({ rev: getRev(), pointers: live?.pointers || [] });
-            res.write(snapshot + '\n');
-          } catch {}
-          const heartbeat = setInterval(() => {
-            if (!res.destroyed) {
-              pollPointers().catch(() => {});
-            }
-          }, 1500);
-          heartbeat.unref?.();
-          res.once('close', () => {
-            clearInterval(heartbeat);
-            pointerStreams.delete(res);
-            if (pointerStreams.size === 0 && pointerPollTimer) {
-              clearInterval(pointerPollTimer);
-              pointerPollTimer = null;
-            }
+          const stream = { blocked:false, latest:null, send(line) {
+            if (!res.destroyed) this.blocked = !res.write(line);
+          }};
+          res.flushHeaders();
+          pointerStreams.add(stream);
+          res.on('drain', () => {
+            stream.blocked = false;
+            const pending = stream.latest;
+            stream.latest = null;
+            if (pending) stream.send(pending);
           });
+          res.once('close', () => pointerStreams.delete(stream));
           return;
         }
 
         if (req.method === 'GET' && route === 'config') {
           const configRes = await guestRelay.rpc('config', hostBrowserToken);
+          if (configRes.rev > currentRev) await synchronize(configRes.rev);
+          if (configRes.rev !== currentRev) throw Object.assign(Error('Synchronizing the project.'), {status:503});
           const tree = await getTree();
           const localEntryUrl = (tree && Object.hasOwn(tree, 'index.html')) ? (assetPrefix() + 'index.html') : null;
+          if (configRes.rev !== currentRev) throw Object.assign(Error('Synchronizing the project.'), {status:503});
           const rewritten = { ...configRes, entryUrl: localEntryUrl };
           res.writeHead(200, { 'content-type': 'application/json' });
           return res.end(JSON.stringify(rewritten));
@@ -245,11 +225,13 @@ export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTre
   return {
     browserUrl: `http://127.0.0.1:${port}/view/${roomId}#${localBrowserToken}`,
     port,
+    pushPointers,
+    setRevision(rev) {
+      if (rev <= currentRev) return;
+      currentRev = rev;
+      assetToken = randomBytes(32).toString('base64url');
+    },
     close() {
-      if (pointerPollTimer) clearInterval(pointerPollTimer);
-      for (const res of pointerStreams) {
-        if (!res.destroyed) res.end();
-      }
       pointerStreams.clear();
       server.close();
       server.closeAllConnections?.();

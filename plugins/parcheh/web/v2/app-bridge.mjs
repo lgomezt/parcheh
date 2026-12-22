@@ -64,7 +64,7 @@ export function connectParcheh({ stage, parentOrigin } = {}) {
     if (!expected) return () => {};
   } else {
     try {
-      expected = new URL(pageUrl.origin).origin;
+      expected = pageUrl.href === 'about:srcdoc' ? new URL(import.meta.url).origin : new URL(pageUrl.origin).origin;
     } catch {
       return () => {};
     }
@@ -336,4 +336,4 @@ export function connectParcheh({ stage, parentOrigin } = {}) {
   return disconnect;
 }
 
-if (typeof window !== 'undefined' && window.parent !== window) connectParcheh();
+if (typeof window !== 'undefined' && window.parent !== window && !document.querySelector('meta[name=bridge]')) connectParcheh();
