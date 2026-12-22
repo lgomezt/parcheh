@@ -21,4 +21,4 @@ if [ ! -x "$node" ]; then
   /bin/mv -f "$unpacked" "$node"
   trap - EXIT HUP INT TERM
 fi
-exec "$node" "$plugin/src/mcp.mjs"
+exec "$node" "$plugin/src/launcher.mjs"

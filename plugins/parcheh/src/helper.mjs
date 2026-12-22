@@ -9,6 +9,7 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { loadOrCreateDeviceIdentity } from './device-identity.mjs';
 import { createRoomRuntime, openClient } from './client.mjs';
+import packageInfo from '../package.json' with { type:'json' };
 
 export function helperSocketPath(home) {
   const directPath = join(home, 'helper.sock');
@@ -46,6 +47,7 @@ export async function startHelperServer({
   }
 
   const connections = new Set();
+  let cleaning = 0;
   let lastActivity = Date.now();
   let closing = false;
   const roomRuntime = createRoomRuntime(() => { lastActivity = Date.now(); });
@@ -86,7 +88,22 @@ export async function startHelperServer({
         return;
       }
       if (msg.type === 'ping') {
-        socket.write(JSON.stringify({ id: msg.id, type: 'pong', pid: process.pid, deviceId: deviceIdentity.deviceId }) + '\n');
+        // A new launcher can retire an idle helper, never a peer, preview or pending delivery.
+        const version = packageInfo.version;
+        const retiring = typeof msg.requestVersion === 'string' && /^\d+\.\d+\.\d+$/.test(msg.requestVersion) &&
+          msg.requestVersion.localeCompare(version,'en',{numeric:true}) > 0 && !sessionClient &&
+          !cleaning && connections.size === 1 && !roomRuntime.activePreviewServers.size &&
+          !roomRuntime.guestRelaysByRoom.size && !roomRuntime.pendingDeliveries.size &&
+          !roomRuntime.reconnecting.size && !roomRuntime.updates.size && !roomRuntime.localViews.size;
+        const reply = JSON.stringify({ id:msg.id, type:'pong', pid:process.pid, deviceId:deviceIdentity.deviceId,
+          version, ...(retiring && {retiring:true}) }) + '\n';
+        if (retiring) {
+          connections.delete(socket);
+          closeServer();
+          socket.end(reply);
+          return;
+        }
+        socket.write(reply);
         return;
       }
       if (msg.type === 'call') {
@@ -99,7 +116,11 @@ export async function startHelperServer({
           function progress(value, message) {
             socket.write(JSON.stringify({ id: msg.id, type: 'progress', value, message }) + '\n');
           }
-          const result = await (await sessionClient)[msg.name](msg.args, progress);
+          const session = await sessionClient;
+          if (!Object.hasOwn(session,msg.name) || typeof session[msg.name] !== 'function') {
+            throw Error('This room is using an earlier version of parcheh. Try again in a new session after the room closes.');
+          }
+          const result = await session[msg.name](msg.args, progress);
           socket.write(JSON.stringify({ id: msg.id, type: 'done', ok: true, result }) + '\n');
         } catch (error) {
           socket.write(JSON.stringify({ id: msg.id, type: 'done', ok: false, message: error.message || 'parcheh tool failed.' }) + '\n');
@@ -115,7 +136,9 @@ export async function startHelperServer({
       if (sessionClient) {
         const pending = sessionClient;
         sessionClient = null;
-        await pending.then(client => client.close()).catch(() => {});
+        cleaning++;
+        try { await pending.then(client => client.close()).catch(() => {}); }
+        finally { cleaning--; }
       }
     }
 
@@ -141,9 +164,8 @@ export async function startHelperServer({
     roomRuntime.close();
     for (const socket of connections) socket.destroy();
     connections.clear();
-    server.close(() => {
-      try { unlinkSync(sockPath); } catch {}
-    });
+    // Node releases the Unix socket on close. A delayed unlink could remove its successor.
+    server.close();
   }
 
   const checkTimer = setInterval(async () => {
@@ -169,7 +191,7 @@ export async function startHelperServer({
   return { sockPath, pid: process.pid, deviceIdentity, close: closeServer };
 }
 
-export async function connectHelper({ home, env = process.env, getRoots = async () => [] } = {}) {
+export async function connectHelper({ home, env = process.env, onlyExisting = false, getRoots = async () => [] } = {}) {
   const resolvedHome = resolve(home || env.PARCHEH_HOME || join(homedir(), '.parcheh'));
   const sockPath = helperSocketPath(resolvedHome);
 
@@ -186,6 +208,7 @@ export async function connectHelper({ home, env = process.env, getRoots = async 
     socket = await tryConnect();
   } catch (err) {
     if (err.code === 'ENOENT' || err.code === 'ECONNREFUSED') {
+      if (onlyExisting) return null;
       const child = spawn(process.execPath, [fileURLToPath(new URL('./helper.mjs', import.meta.url))], {
         detached: true,
         stdio: 'ignore',
@@ -257,11 +280,11 @@ export async function connectHelper({ home, env = process.env, getRoots = async 
   ];
 
   const client = {
-    async ping() {
+    async ping(requestVersion) {
       const id = randomUUID();
       return new Promise((resolve, reject) => {
         calls.set(id, { resolve, reject });
-        socket.write(JSON.stringify({ id, type: 'ping' }) + '\n');
+        socket.write(JSON.stringify({ id, type: 'ping', requestVersion }) + '\n');
       });
     },
     async close() {

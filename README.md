@@ -8,7 +8,7 @@ Start with a new project or one you already have. Share one link, ask your own a
 
 ## Installation
 
-Already installed? [Test Changes history on two Macs](#test-changes-history-on-two-macs).
+Already installed? [How updates work](#keeping-parcheh-up-to-date) · [Test Changes history on two Macs](#test-changes-history-on-two-macs).
 
 Paste this in your favorite AI.
 
@@ -51,7 +51,7 @@ These builds require an Apple silicon Mac. Check compatibility and Git before in
 
 > Rubbing the lamp 🪔 I’ll check for parcheh, install anything missing and make sure it connects.
 
-**Codex** — Check `codex plugin marketplace list` and `codex plugin list`. Run only the missing steps.
+**Codex** — Check `codex plugin marketplace list` and `codex plugin list`. For an existing Git marketplace installation from before 0.5.1, refresh it once with `codex plugin marketplace upgrade parcheh-pilot` and check the installed version. Otherwise run only the missing steps.
 
 ```sh
 codex plugin marketplace add https://github.com/lgomezt/parcheh.git
@@ -67,7 +67,7 @@ claude plugin install parcheh@parcheh-pilot --scope user
 
 If the CLI is unavailable, use the app’s plugin manager with the same repository. If the download times out, check for partial setup before retrying with the local checkout below.
 
-**Antigravity** — Check `agy plugin list`. Download `parcheh-antigravity-macos-arm64.zip` from the [official release](https://github.com/lgomezt/parcheh/releases/latest), verify its SHA-256 against the release digest and extract it to a stable user folder. Set `PLUGIN_ROOT` to the extracted `parcheh` directory.
+**Antigravity** — Check `agy plugin list`. Keep an existing installation with automatic updates. For first use or a pre-0.5.1 pilot installation, download `parcheh-antigravity-macos-arm64.zip` from the [official release](https://github.com/lgomezt/parcheh/releases/latest), verify its SHA-256 against the release digest and extract it to a stable user folder. Set `PLUGIN_ROOT` to the extracted `parcheh` directory.
 
 ```sh
 agy plugin validate "$PLUGIN_ROOT"
@@ -125,6 +125,14 @@ Keep these steps in your tools. Preserve the original request and invitation. Ne
 - **Relay still unreachable.** If tools are present, say “parcheh is installed 🍀 I couldn’t reach the room service from here.” Keep the failure stage and time in the chat for diagnosis. Don’t send the person to another website or ask for another invitation.
 - **Already hosting or already joined.** Check local room status and reopen the existing private preview for that room. If this Mac has no matching membership, preserve the error for diagnosis. Never assume a guest is the host from a network error. Only a confirmed “This room is no longer available” calls for a fresh invite.
 
+### Keeping parcheh up to date
+
+Install the Codex marketplace plugin or the Antigravity Mac kit once. Starting with 0.5.1, parcheh checks for signed runtime updates in the background. Keep working as usual. A running project stays on its current version. The next time the coding app starts parcheh and the previous helper is free, the new version takes over.
+
+There’s no update message to type. If a download fails, you can keep using the previous version. Updating keeps your project history, drafts and approval settings in place. The app’s plugin list may still show the original installer version. Changes to app permissions, plugin instructions or the bundled Node executable can still require an installer update.
+
+If you’re testing with an older pilot install, finish the current room first. Use the [installation steps](#install-on-the-mac) once to replace it with the installer that supports updates. A coding app may ask you to reload when the plugin itself changes.
+
 ## How to use it
 
 1. Ask your agent to start a parcheh room.
@@ -133,9 +141,9 @@ Keep these steps in your tools. Preserve the original request and invitation. Ne
 
 ## Try a live edit
 
-On Apple silicon Macs, update the plugin in both coding apps and open fresh chats. Ask one agent to start an empty parcheh room. Share the invitation from chat and keep the host Mac awake. Join in the other app and ask it to make a page with a blue button. Ask the first agent to turn it green. Check that both previews update. Keep personal preview links private.
+On Apple silicon Macs, open a fresh chat in each coding app. Ask one agent to start an empty parcheh room. Share the invitation from chat and keep the host Mac awake. Join in the other app and ask it to make a page with a blue button. Ask the first agent to turn it green. Check that both previews update. Keep personal preview links private.
 
-**Approvals in 0.5.0.** Approving Start or Join lets this app on this Mac read shared files and history and publish completed text edits for your membership. Your coding app decides when to prompt. Existing settings stay unchanged. To reduce repeat prompts, review the optional preset for [Codex marketplace](https://github.com/lgomezt/parcheh/blob/main/plugins/parcheh/optional-live-edits.toml) or [Antigravity CLI](https://github.com/lgomezt/parcheh/blob/main/plugins/parcheh/optional-live-edits.json). Merge only those entries into the matching registration if you choose. Keep stricter policies. The preset asks at entry and allows only `read_room` and `publish_changes` without repeated approval. Remove the added entries to undo it.
+**Approvals.** Approving Start or Join lets this app on this Mac read shared files and history and publish completed text edits for your membership. Your coding app decides when to prompt. Existing settings stay unchanged. To reduce repeat prompts, review the optional preset for [Codex marketplace](https://github.com/lgomezt/parcheh/blob/main/plugins/parcheh/optional-live-edits.toml) or [Antigravity CLI](https://github.com/lgomezt/parcheh/blob/main/plugins/parcheh/optional-live-edits.json). Merge only those entries into the matching registration if you choose. Keep stricter policies. The preset asks at entry and allows only `read_room` and `publish_changes` without repeated approval. Remove the added entries to undo it.
 
 You can ask your agent to review each change or visit just once. Leaving or ending the room clears remembered access. The agent shares completed text changes, keeps unfinished drafts private and stops if a target has changed. Deletions, larger edits, binary files and flagged changes use the ordinary review flow. Private rooms still require verification.
 
@@ -143,11 +151,7 @@ You can ask your agent to review each change or visit just once. Leaving or endi
 
 Use two Apple silicon Macs. One person uses Codex and the other uses Antigravity. Either can host. Use only the sample project below. Keep the host Mac awake and both previews open.
 
-**Update both apps first.** Send this in each coding app.
-
-> Install or update parcheh from https://github.com/lgomezt/parcheh to 0.5.0. Keep my approval settings. Verify that the active plugin has open_project, set_work_mode and publish_changes.
-
-For an existing Codex marketplace install, refresh the configured marketplace with `codex plugin marketplace upgrade parcheh-pilot`, then check the installed plugin version and apply the plugin update if offered. For Antigravity, use the [0.5.0 Mac download](https://github.com/lgomezt/parcheh/releases/tag/v0.5.0) and the [install steps](#install-on-the-mac). Open fresh chats. If tools are missing, reload the app and check the active plugin again. Start a new test room because an existing host keeps the version it started with.
+**Before you start**, install parcheh in each coding app if needed. Open fresh chats and start a new room. If you already have the installer with automatic updates, just start working. See [how updates work](#keeping-parcheh-up-to-date).
 
 **1. Codex starts the room.** Send this in the host chat.
 

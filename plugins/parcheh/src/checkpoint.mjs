@@ -1,8 +1,13 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const executable = fileURLToPath(new URL('../runtime/checkpoint-model', import.meta.url));
+// Updated JavaScript runs from the device cache. Keep using the native
+// caption helper that was installed beside the kit's Node executable.
+const native = dirname(process.execPath);
+const executable = basename(native)==='runtime' ? join(native,'checkpoint-model')
+  : fileURLToPath(new URL('../runtime/checkpoint-model', import.meta.url));
 const source = fileURLToPath(new URL('./checkpoint-model.swift', import.meta.url));
 
 async function describe(input) {
