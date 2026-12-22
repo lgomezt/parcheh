@@ -6,10 +6,11 @@ import { pipeline } from 'node:stream/promises';
 import { lstat, mkdir, open, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { openDocumentStore } from './document-store.mjs';
+import { roomVersions } from './versions.mjs';
 import { openCoordinator } from './coordinator.mjs';
 import { lockProject, prepareProject } from './project-continuity.mjs';
 import { createHistory, scanTree } from './project.mjs';
-import { embeddedShell, projectAsset, projectAssetBytes, projectAssetPolicy } from './project-assets.mjs';
+import { brandedShell, embeddedShell, projectAsset, projectAssetBytes, projectAssetPolicy } from './project-assets.mjs';
 import { invalidDisplayName, normalizeDisplayName } from './display-name.mjs';
 import {
   verifyAuthToken,
@@ -23,6 +24,8 @@ import {
 const assets = new Map([
   ['/project.js', 'project.js'],
   ['/invite.mjs', 'invite.mjs'],
+  ['/history.mjs', 'history.mjs'],
+  ['/history.css', 'history.css'],
   ['/display-name.mjs', new URL('./display-name.mjs', import.meta.url)],
   ['/join.js', 'join.js'],
   ['/browser-handoff.mjs', 'browser-handoff.mjs'],
@@ -201,7 +204,7 @@ async function serveHost(options, lock, continuation) {
   const { loadOrCreateDeviceIdentity } = await import('./device-identity.mjs');
   const hostIdentity = deviceIdentity || await loadOrCreateDeviceIdentity(continuityHome || dirname(storage));
 
-  const effectiveRelayOrigin = relayOrigin || (process.env.PARCHEH_RELAY_ORIGIN || '').trim() || null;
+  const effectiveRelayOrigin = options.localOnly ? null : relayOrigin || (process.env.PARCHEH_RELAY_ORIGIN || '').trim() || null;
   const embed = roomLinks && {outer:effectiveRelayOrigin, bridge:bridgeOrigin};
   if (effectiveRelayOrigin) {
     bind = '127.0.0.1';
@@ -223,6 +226,7 @@ async function serveHost(options, lock, continuation) {
   let current=await history.head(), config=shareConfig(current.tree), currentBytes=snapshotBytes(current);
   const scopeRev=current.rev, floor=continuation?.floor ?? 1;
   const scopeBaseline=floor>1 ? await history.head(floor) : null;
+  const versions = await roomVersions(history, floor, () => current);
   let activeBulk=0, activeBytes=0;
   function reserveBulk(bytes, counted=true) {
     if (bytes>MAX_BULK_BYTES) throw fail(413,'Room transfer exceeds the size limit.');
@@ -362,16 +366,17 @@ async function serveHost(options, lock, continuation) {
   const pointerStreams = new Set();
   function visiblePointers(member, now = Date.now()) {
     if (!sharingByMember.get(member.id)?.sharing.pointers) return [];
-    return [...pointers.values()].filter(p => p.memberId !== member.id && p.surface === appSurface()
+    return [...pointers.values()].filter(p => p.memberId !== member.id && p.surface === appSurface(member.id)
       && now-p.at < POINTER_TIMEOUT && now-(lastSeen.get(p.memberId) ?? 0) < PEER_TIMEOUT)
       .map(({at, ...pointer}) => pointer);
   }
   function publishPointers(heartbeat = false) {
     for (const client of pointerStreams) client.send(heartbeat);
     relayTransport?.publishPointers(id => sharingByMember.has(id)
-      ? {rev:current.rev, pointers:visiblePointers({id})} : null);
+      ? {rev:versions.selected(id).rev, pointers:visiblePointers({id})} : null);
   }
   function cleanupMemberPresence(memberId) {
+    versions.clear(memberId);
     pointers.delete(memberId);
     lastSeen.delete(memberId);
     editing.delete(memberId);
@@ -390,7 +395,7 @@ async function serveHost(options, lock, continuation) {
     let blocked = false, last;
     const client = {id:member.id, close() { if (!res.destroyed) res.end(); }, send(heartbeat = false) {
       if (blocked || res.destroyed) return;
-      const snapshot = JSON.stringify({rev:current.rev, pointers:visiblePointers(member)});
+      const snapshot = JSON.stringify({rev:versions.selected(member.id).rev, pointers:visiblePointers(member)});
       if (last === snapshot && !heartbeat) return;
       last = snapshot;
       // A slow connection retains only its current write. Drain samples fresh room state.
@@ -402,13 +407,32 @@ async function serveHost(options, lock, continuation) {
     client.send();
   }
   function documentAccess(member,id) {
+    if(versions.selected(member.id) !== current) throw fail(403,'Shared documents are available in Main only.');
     if(!sharingByMember.get(member.id).sharing.actions) throw fail(403,'Action sharing is off.');
     if(!config?.document || id!==config.document.id) throw fail(409,'Unknown or changed shared document.');
     return config.document;
   }
-  const assetPrefix=()=>'/project-assets/'+roomId+'/'+assetToken+'/'+current.rev+'/';
-  const entryUrl=()=>Object.hasOwn(current.tree,'index.html') ? assetPrefix()+'index.html' : null;
-  const appSurface=()=> 'app:'+(config?.surface ?? 'page')+':'+current.rev;
+  const assetRoot='/project-assets/'+roomId+'/';
+  const assetPrefix=(view)=>assetRoot+(view.key ?? assetToken)+'/'+view.rev+'/';
+  const entryUrl=(view=current)=>Object.hasOwn(view.tree,'index.html') ? assetPrefix(view)+'index.html' : null;
+  const appSurface=id=> {
+    const view=versions.selected(id);
+    return 'app:'+(view === current ? config?.surface ?? 'page' : 'page')+':'+view.rev;
+  };
+  async function accepted(member, receipt, submissionId) {
+    const head=await versions.accepted(member.id,receipt);
+    coordinator.recordRevision({rev:receipt.rev,oid:receipt.oid,actor:member.name,submissionId});
+    if (!head) { publishPointers(); return; }
+    const priorOid = current.oid;
+    current=head; config=shareConfig(head.tree); currentBytes=snapshotBytes(head);
+    scope=documentScope(config);
+    refreshDocuments();
+    assetToken=token(); pointers.clear(); actions.length=0; publishPointers();
+    if (relayTransport) {
+      await relayTransport.broadcastRevision({rev:head.rev, oid:head.oid, prevOid:priorOid}).catch(() => {});
+      await syncPoster();
+    }
+  }
   function addMember(name, { email = null, emailVerified = false, deviceKey = null } = {}) {
     let enrolled;
     try {
@@ -436,7 +460,7 @@ async function serveHost(options, lock, continuation) {
       publishPointers();
       return;
     }
-    if (msg?.surface!==appSurface()) throw fail(400,'Unknown or stale shared surface.');
+    if (msg?.surface!==appSurface(member.id)) throw fail(400,'Unknown or stale shared surface.');
     const { sharing }=sharingByMember.get(member.id);
     const event={memberId:member.id,name:member.name,surface:msg.surface};
     if (msg.kind==='pointer') {
@@ -448,7 +472,7 @@ async function serveHost(options, lock, continuation) {
       publishPointers();
       return;
     }
-    if (msg.kind!=='action' || !config?.actions.includes(msg.actionId) || config.document?.actions.includes(msg.actionId)) {
+    if (versions.selected(member.id)!==current || msg.kind!=='action' || !config?.actions.includes(msg.actionId) || config.document?.actions.includes(msg.actionId)) {
       throw fail(400,'Unknown or undeclared action.');
     }
     const coordinates=Object.hasOwn(config.payloads,msg.actionId) && actionPayloads.get(config.payloads[msg.actionId]);
@@ -499,9 +523,12 @@ async function serveHost(options, lock, continuation) {
         res.setHeader('access-control-allow-origin','*');
         return await asset(res,assets.get(path),'text/javascript',shellPolicy);
       }
-      if(req.method==='GET' && path.startsWith(assetPrefix()) && entryUrl()) {
-        const prefix=assetPrefix();
-        const file=projectAsset(current.tree,path.slice(prefix.length));
+      if(req.method==='GET' && path.startsWith(assetRoot)) {
+        const [key, rev]=path.slice(assetRoot.length).split('/');
+        const view=key===assetToken ? current : versions.asset(key,Number(rev));
+        if (!view || !path.startsWith(assetPrefix(view)) || !entryUrl(view)) throw fail(404,'Unknown project version.');
+        const prefix=assetPrefix(view);
+        const file=projectAsset(view.tree,path.slice(prefix.length));
         if(!file) throw fail(404,'Unknown project asset.');
         holdResponse(res,file.data.length,false);
         res.removeHeader('x-frame-options');
@@ -513,7 +540,7 @@ async function serveHost(options, lock, continuation) {
         return res.end(projectAssetBytes(file));
       }
       if (embed && req.method === 'GET' && path === '/embed/' + roomId && req.headers['sec-fetch-dest'] === 'iframe') {
-        return await embeddedShell(res, shellPolicy, embed);
+        return await embeddedShell(res, brandedShell(shellPolicy,origin), embed);
       }
       const isTopLevelShellNavigation = req.method === 'GET' &&
         (path === '/r/' + roomId || path === '/view/' + roomId) &&
@@ -526,8 +553,8 @@ async function serveHost(options, lock, continuation) {
       if(req.method==='GET') {
         if(path==='/r/'+roomId) return await asset(res,'join.html','text/html',shellPolicy + "; img-src 'self' blob:; font-src 'self'");
         if(inviteBrandAssets.has(path)) return await asset(res,path.slice(1),inviteBrandAssets.get(path),shellPolicy);
-        if(path==='/view/'+roomId) return await asset(res,'project.html','text/html',shellPolicy);
-        if(assets.has(path)) return await asset(res,assets.get(path),'text/javascript',shellPolicy);
+        if(path==='/view/'+roomId) return await asset(res,'project.html','text/html',brandedShell(shellPolicy,origin));
+        if(assets.has(path)) return await asset(res,assets.get(path),path.endsWith('.css')?'text/css':'text/javascript',shellPolicy);
       }
       if (req.method === 'GET' && /^\/api\/rooms\/[^/]+\/invite-preview$/.test(path)) {
         const secret = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1];
@@ -646,7 +673,7 @@ async function serveHost(options, lock, continuation) {
           const grant = coordinator.verifyGrant(rawToken);
           if (!req.headers.authorization?.startsWith('Bearer ') || !grant) throw fail(403, 'Room credential required.');
           if (grant.revoked) throw fail(403, 'Participant has been revoked or left the room.');
-          if (grant.role !== 'editor') throw fail(403, 'Wrong credential for this operation.');
+          if (grant.role !== 'editor' || grant.memberRole !== 'editor') throw fail(403, 'Wrong credential for this operation.');
           if (coordinator.isInviteRevoked() || Date.now() > expires) throw fail(403, 'Invitation has been revoked or expired.');
           const bytes = await rawBody(req, 2048);
           if (bytes.length === 0) throw fail(400, 'Empty handoff body.');
@@ -662,6 +689,7 @@ async function serveHost(options, lock, continuation) {
         }
         throw fail(405, 'Method not allowed.');
       }
+      if (options.localOnly && ['join','invite','host-invite','new-invite'].includes(route)) throw fail(403,'Private project.');
       if(route==='join' && req.method==='POST'){
         const msg=await jsonBody(req);
         fields(msg,['inviteSecret','displayName'],['requestId','handoff','claimToken','deviceCertificate','guestEdPubHex','joinProofNonce','joinProofSigHex','email']);
@@ -755,12 +783,25 @@ async function serveHost(options, lock, continuation) {
       const grant = coordinator.verifyGrant(rawToken);
       if (!req.headers.authorization?.startsWith('Bearer ') || !grant) throw fail(403, 'Room credential required.');
       if (grant.revoked) throw fail(403, 'Participant has been revoked or left the room.');
-      const browser=['activity','live','pointers','config','document','invite'].includes(route);
+      const historyControl=['versions','visit','promote','thumbnail'].includes(route);
+      const browser=historyControl || ['activity','live','pointers','config','document','invite','menu'].includes(route);
+      const member=grant.member, editor=grant.memberRole==='editor';
+      if (!editor) {
+        versions.clear(member.id);
+        if (historyControl || !browser || route==='invite') throw fail(403,'Editor access required.');
+      }
       if (grant.role!==(browser?'browser':'editor')) throw fail(403,'Wrong credential for this operation.');
       if (req.method==='GET') {
-        if(route==='snapshot') {
-          holdResponse(res,currentBytes);
-          return json({...current,...publicAddressFields()});
+        if (route==='menu') return json({editor, away:versions.selected(member.id)!==current});
+        if (route==='versions') {
+          const present=coordinator.activeMembers().filter(m=>m.id===member.id || Date.now()-(lastSeen.get(m.id)??0)<PEER_TIMEOUT);
+          return json(versions.list(member.id,present));
+        }
+        if (route==='thumbnail') return json(await versions.thumbnail(Number(url.searchParams.get('rev'))));
+        if(route==='snapshot' || route==='working') {
+          const view=route==='working' ? versions.selected(member.id) : current;
+          holdResponse(res,view===current ? currentBytes : snapshotBytes(view));
+          return json({rev:view.rev,oid:view.oid,tree:view.tree,...(view!==current && versions.describe(member.id)),...(route==='working' && {actor:versions.author(view.rev)}),...publicAddressFields()});
         }
         if(route==='scope') return json({tree:scopeRules});
         if(route==='history') {
@@ -784,28 +825,49 @@ async function serveHost(options, lock, continuation) {
         if(route==='status') return json({
           conditionalSubmit:true,
           ...publicAddressFields(), ...(roomLinks && {sharingMode:coordinator.sharingMode()}),
-          roomId,rev:current.rev,oid:current.oid,members:coordinator.activeMembers(),previewAvailable:!!entryUrl(),
+          roomId,rev:current.rev,oid:current.oid,view:versions.describe(member.id),members:coordinator.activeMembers(),previewAvailable:!!entryUrl(),
           browserMode:entryUrl() ? 'project' : 'source-only',sharing:settings.sharing,
         });
-        if(route==='config') return json({rev:current.rev,config,entryUrl:entryUrl(),sharing:settings.sharing});
+        const view=versions.selected(member.id);
+        if(route==='config') return json({...versions.describe(member.id),config:view===current ? config : null,
+          entryUrl:entryUrl(view),sharing:settings.sharing});
         if(route==='pointers') return streamPointers(grant.member,res);
         if(route==='live') {
           const now=Date.now();
-          const surface=appSurface();
+          const surface=appSurface(member.id);
           if(now-(lastSeen.get(grant.member.id)??0)>=PEER_TIMEOUT) pointers.delete(grant.member.id);
           lastSeen.set(grant.member.id,now);
           for(const [id,lease] of editing) if(lease.expires<=now) editing.delete(id);
           const activeMembers = coordinator.activeMembers();
-          const peers=activeMembers.filter(m=>m.id!==grant.member.id && now-(lastSeen.get(m.id)??0)<PEER_TIMEOUT);
+          const peers=activeMembers.filter(m=>m.id!==grant.member.id && versions.selected(m.id).rev===view.rev && now-(lastSeen.get(m.id)??0)<PEER_TIMEOUT);
           return json({
             ...publicAddressFields(),
-            rev:current.rev,self:grant.member,peers,...settings,actionSeq:sequence,
-            documentHead:settings.sharing.actions && config?.document ? documentStore().head(config.document.id) : 0,
-            editing:activeMembers.filter(m=>editing.has(m.id)).map(m=>({memberId:m.id,name:m.name})),
-            actions:settings.sharing.actions ? actions.filter(e=>e.seq>settings.sharingActionSeq && e.surface===surface) : [],
+            rev:view.rev,self:grant.member,peers,...settings,actionSeq:sequence,
+            documentHead:view===current && settings.sharing.actions && config?.document ? documentStore().head(config.document.id) : 0,
+            editing:activeMembers.filter(m=>editing.has(m.id) && versions.selected(m.id).rev===view.rev).map(m=>({memberId:m.id,name:m.name})),
+            actions:view===current && settings.sharing.actions ? actions.filter(e=>e.seq>settings.sharingActionSeq && e.surface===surface) : [],
             pointers:visiblePointers(grant.member,now),
           });
         }
+      }
+      if (req.method==='POST' && route==='visit') {
+        const msg=await jsonBody(req);
+        fields(msg,['rev']);
+        return await versions.ordered(async () => {
+          const result=await versions.visit(member.id,msg.rev);
+          pointers.delete(member.id);
+          publishPointers();
+          return json(result);
+        });
+      }
+      if (req.method==='POST' && route==='promote') {
+        const msg=await jsonBody(req);
+        fields(msg,['sourceRev','mainRev']);
+        return await versions.ordered(async () => {
+          const result=await versions.promote(member,msg.sourceRev,msg.mainRev);
+          await accepted(member,result,null);
+          return json({rev:result.rev});
+        });
       }
       if (req.method==='POST' && route==='host-ready') {
         if (grant.member.id!==coordinator.getHostMemberId()) throw fail(403,'Only the host can finish room setup.');
@@ -912,8 +974,9 @@ async function serveHost(options, lock, continuation) {
       }
       if (req.method === 'POST' && route === 'pack') {
         const msg = await jsonBody(req, 16384);
-        fields(msg, [], ['wantOid', 'haveOids']);
-        const requested = current;
+        fields(msg, [], ['wantOid', 'haveOids', 'working']);
+        const requested = msg.working === true ? versions.selected(member.id) : current;
+        const location = requested===current ? {} : {away:true,pinned:requested.pinned};
         const targetOid = msg.wantOid ?? requested.oid;
         if (typeof targetOid !== 'string' || !/^[0-9a-f]{40}$/.test(targetOid)) {
           throw fail(400, 'Invalid wantOid.');
@@ -932,38 +995,40 @@ async function serveHost(options, lock, continuation) {
           });
           return res.end(packBuf);
         }
-        return json({ ...publicAddressFields(), rev: requested.rev, oid: requested.oid, packBase64: packBuf.toString('base64') });
+        return json({ ...publicAddressFields(), ...location, ...(msg.working && {actor:versions.author(requested.rev)}), rev: requested.rev, oid: requested.oid, packBase64: packBuf.toString('base64') });
       }
       if(req.method==='POST' && route==='submit'){
         const length=Number(req.headers['content-length'] ?? MAX_SUBMIT_BYTES);
         if(length>MAX_SUBMIT_BYTES) throw fail(413,'Message exceeds limit.');
         const release=reserveBulk(length);
         try {
-          const msg=await jsonBody(req,MAX_SUBMIT_BYTES); fields(msg,['id','baseRev','changes'],['ifUnchanged']);
+          const msg=await jsonBody(req,MAX_SUBMIT_BYTES); fields(msg,['id','baseRev','changes'],['ifUnchanged','pinned','title','recovered','caption','savedAt','followingPaths']);
           if(msg.ifUnchanged!==undefined && msg.ifUnchanged!==true) throw fail(400,'Invalid submission condition.');
+          if (msg.caption !== undefined) {
+            const c = msg.caption;
+            fields(c,['summary','model'],['related','previousId']);
+            if (!['local-rules','on-device'].includes(c.model) || typeof c.summary !== 'string' ||
+              c.summary.length > 140 || /[\x00-\x1f\x7f]/.test(c.summary) ||
+              (c.related !== undefined && typeof c.related !== 'boolean') ||
+              (c.previousId !== undefined && (typeof c.previousId !== 'string' || !uuid.test(c.previousId)))) throw fail(400,'Invalid description.');
+          }
+          if (msg.savedAt !== undefined && (!Number.isSafeInteger(msg.savedAt) || msg.savedAt < 1 || msg.savedAt > 8640000000000000)) throw fail(400,'Invalid checkpoint time.');
+          if (msg.followingPaths !== undefined && (!msg.recovered || !Array.isArray(msg.followingPaths) || msg.followingPaths.length > 20000 ||
+            msg.followingPaths.some(p => typeof p !== 'string' || p.length > 4096))) throw fail(400,'Invalid checkpoint paths.');
+          if (['pinned','recovered'].some(key=>msg[key]!==undefined && typeof msg[key]!=='boolean')) throw fail(400,'Invalid version.');
           if(typeof msg.id!=='string'||msg.id.length>100||!msg.id||!Number.isSafeInteger(msg.baseRev)||msg.baseRev<1) throw fail(400,'Invalid submission.');
-          let receipt;
-          try { receipt=await history.submit({...msg,author:grant.member.name},{scopeRev, minimumRev:floor, excluded:continuation?.excluded, originalRules:continuation?.originalRules}); }
-          catch (error) {
-            if(msg.ifUnchanged && error.code==='STALE_FILE') return json({outcome:'stale'});
-            throw fail(409,'Submission rejected. Check the base, changed paths, and submission ID.');
-          }
-          coordinator.recordRevision({ rev: receipt.rev, oid: receipt.oid, actor: grant.member.name, submissionId: msg.id });
-          if(receipt.rev>current.rev){
-            const priorOid = current.oid;
-            const head=await history.head();
-            if(head.rev>current.rev){
-              current=head;config=shareConfig(head.tree);currentBytes=snapshotBytes(head);
-              scope=documentScope(config);
-              refreshDocuments();
-              assetToken=token();pointers.clear();actions.length=0;publishPointers();
+          return await versions.ordered(async () => {
+            let receipt;
+            try {
+              receipt=await history.submit({...msg,author:member.name},{scopeRev, minimumRev:floor,
+                excluded:continuation?.excluded, originalRules:continuation?.originalRules});
+            } catch (error) {
+              if(msg.ifUnchanged && error.code==='STALE_FILE') return json({outcome:'stale'});
+              throw fail(409,'Submission rejected. Check the base, changed paths, title, and submission ID.');
             }
-            if (relayTransport) {
-              await relayTransport.broadcastRevision({ rev: receipt.rev, oid: receipt.oid, prevOid: priorOid }).catch(() => {});
-              await syncPoster();
-            }
-          }
-          return json(receipt);
+            await accepted(member,receipt,msg.id);
+            return json(receipt);
+          });
         } finally {
           release();
         }

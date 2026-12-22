@@ -231,7 +231,7 @@ export function openCoordinator(dbPath, {
     if (!rawToken || typeof rawToken !== 'string') return null;
     const hash = sha256Hex(rawToken);
     const row = db.prepare(`
-      SELECT g.role, g.revokedAt AS grantRevokedAt,
+      SELECT g.role, m.role AS memberRole, g.revokedAt AS grantRevokedAt,
              m.id, m.name, m.colorIndex, m.email, m.emailVerified, m.revokedAt AS memberRevokedAt
       FROM grants g
       JOIN members m ON g.memberId = m.id
@@ -253,6 +253,7 @@ export function openCoordinator(dbPath, {
         }),
       },
       role: row.role,
+      memberRole: row.memberRole,
     };
   }
 

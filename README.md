@@ -8,6 +8,8 @@ Start with a new project or one you already have. Share one link, ask your own a
 
 ## Installation
 
+Already installed? [Test Changes history on two Macs](#test-changes-history-on-two-macs).
+
 Paste this in your favorite AI.
 
 > Help me install parcheh from https://github.com/lgomezt/parcheh
@@ -133,6 +135,54 @@ Keep these steps in your tools. Preserve the original request and invitation. Ne
 
 On Apple silicon Macs, update the plugin in both coding apps and open fresh chats. Ask one agent to start an empty parcheh room. Share the invitation from chat and keep the host Mac awake. Join in the other app and ask it to make a page with a blue button. Ask the first agent to turn it green. Check that both previews update. Keep personal preview links private.
 
-**Approvals in 0.3.4.** Approving Start or Join lets this app on this Mac read shared files and history and publish completed text edits for your membership. Your coding app decides when to prompt. Existing settings stay unchanged. To reduce repeat prompts, review the optional preset for [Codex marketplace](https://github.com/lgomezt/parcheh/blob/main/plugins/parcheh/optional-live-edits.toml) or [Antigravity CLI](https://github.com/lgomezt/parcheh/blob/main/plugins/parcheh/optional-live-edits.json). Merge only those entries into the matching registration if you choose. Keep stricter policies. The preset asks at entry and allows only `read_room` and `publish_changes` without repeated approval. Remove the added entries to undo it.
+**Approvals in 0.5.0.** Approving Start or Join lets this app on this Mac read shared files and history and publish completed text edits for your membership. Your coding app decides when to prompt. Existing settings stay unchanged. To reduce repeat prompts, review the optional preset for [Codex marketplace](https://github.com/lgomezt/parcheh/blob/main/plugins/parcheh/optional-live-edits.toml) or [Antigravity CLI](https://github.com/lgomezt/parcheh/blob/main/plugins/parcheh/optional-live-edits.json). Merge only those entries into the matching registration if you choose. Keep stricter policies. The preset asks at entry and allows only `read_room` and `publish_changes` without repeated approval. Remove the added entries to undo it.
 
 You can ask your agent to review each change or visit just once. Leaving or ending the room clears remembered access. The agent shares completed text changes, keeps unfinished drafts private and stops if a target has changed. Deletions, larger edits, binary files and flagged changes use the ordinary review flow. Private rooms still require verification.
+
+## Test Changes history on two Macs
+
+Use two Apple silicon Macs. One person uses Codex and the other uses Antigravity. Either can host. Use only the sample project below. Keep the host Mac awake and both previews open.
+
+**Update both apps first.** Send this in each coding app.
+
+> Install or update parcheh from https://github.com/lgomezt/parcheh to 0.5.0. Keep my approval settings. Verify that the active plugin has open_project, set_work_mode and publish_changes.
+
+For an existing Codex marketplace install, refresh the configured marketplace with `codex plugin marketplace upgrade parcheh-pilot`, then check the installed plugin version and apply the plugin update if offered. For Antigravity, use the [0.5.0 Mac download](https://github.com/lgomezt/parcheh/releases/tag/v0.5.0) and the [install steps](#install-on-the-mac). Open fresh chats. If tools are missing, reload the app and check the active plugin again. Start a new test room because an existing host keeps the version it started with.
+
+**1. Codex starts the room.** Send this in the host chat.
+
+> Start an empty parcheh room as Leo. Allow anyone with the invitation to join as an editor. Create one index.html file titled Calculator with a Calculate button that adds 2 + 3 and shows the result. Share the invitation with me.
+
+**2. Antigravity joins.** Send the invitation privately to your partner. They paste it into their chat with this request.
+
+> Join this parcheh room as Mia and open my preview.
+
+Each person clicks **Calculate** and checks for **5**. Each Mac has its own preview address. Share only the invitation. If a preview closes, ask that agent to reopen it.
+
+**3. Mia works independently.** Send the next four messages **one at a time** in Antigravity. Wait for each to finish. Keep the coding agent online.
+
+> Work independently in this parcheh room until I ask to return. Keep my changes on this Mac.
+
+> In index.html, change the calculation to 2 × 3. Save a checkpoint called Multiply.
+
+> Rename the visible heading to Pocket calculator. Save a checkpoint called Rename calculator.
+
+> Add the note “Use the keypad” below the button. Save a checkpoint called Add keypad note.
+
+Mia should see **6** and the note. Leo should still see **5** without the note.
+
+**4. Leo edits the same file.** In Codex, send this while Mia is still working independently.
+
+> On Main, change the heading in index.html to Class calculator. Keep addition. Publish the change as Rename for class.
+
+Leo opens the circular **parcheh** button and selects **Changes history**. Leave it open. Only editors see history.
+
+**5. Mia returns.** Send this in Antigravity.
+
+> Return to live work in this room and share my three saved checkpoints in order.
+
+Leo’s open history should update automatically. Look for Mia’s three saves on a separate version. Related saves may be grouped. Main should still show **Class calculator** and **5**. If there is no overlapping change, independent edits can go straight to Main.
+
+**6. Try Mia’s version, then make it Main.** Leo opens Mia’s newest checkpoint and selects **Join Mia**. Both people should get **6**. In the parcheh menu choose **Make this Main** and confirm. This changes Main for everyone. In **Changes history**, open **Rename for class** and choose **Try this version**. Check for **5**, then choose **Back to Main** and check for **6**.
+
+**Finish.** Ask Mia’s agent to leave, then Leo’s to end the test room. To check the reverse direction, start a new room with Antigravity hosting. If anything differs, record the step, app versions and what each person saw. Keep invitation links, private addresses and chat transcripts out of reports.

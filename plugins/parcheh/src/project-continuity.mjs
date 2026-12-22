@@ -116,11 +116,13 @@ export async function prepareProject(home, source, priorId, onExclude) {
   const hashes = fingerprints(current);
   const dbPath = join(home, 'project-continuity.sqlite');
   const db = new DatabaseSync(dbPath);
-  let latest, previous, head, history, lineage;
+  let latest, previous, head, history, lineage, previousTip, journal;
   try {
     db.exec('PRAGMA busy_timeout=3000; CREATE TABLE IF NOT EXISTS projects (key TEXT PRIMARY KEY, id TEXT); CREATE TABLE IF NOT EXISTS rooms (id TEXT PRIMARY KEY, key TEXT, store TEXT, hashes TEXT)');
     db.exec('CREATE TABLE IF NOT EXISTS lineages (id TEXT PRIMARY KEY, store TEXT, floor INTEGER, sealedRev INTEGER, startRev INTEGER, startOid TEXT)');
     latest = db.prepare('SELECT id FROM projects WHERE key=?').get(key)?.id;
+    if (!db.prepare("PRAGMA table_info(lineages)").all().some(c => c.name === 'sealedTip'))
+      db.exec('ALTER TABLE lineages ADD COLUMN sealedTip INTEGER');
     if (priorId || latest) previous = db.prepare('SELECT * FROM rooms WHERE id=?').get(priorId || latest);
     if (previous) lineage = db.prepare('SELECT * FROM lineages WHERE id=?').get(previous.id);
   } finally { db.close(); }
@@ -129,9 +131,11 @@ export async function prepareProject(home, source, priorId, onExclude) {
   let tree = current;
   if (previous) {
     history = await openHistory(join(home, lineage?.store ?? previous.store));
-    if (lineage && (await history.log())[lineage.startRev-1]?.oid !== lineage.startOid) {
+    journal = await history.log();
+    if (lineage && journal[lineage.startRev-1]?.oid !== lineage.startOid) {
       throw Error('Saved project history does not match its recorded revision. Restore its private project backup.');
     }
+    previousTip = journal.at(-1).rev;
     head = await history.head(lineage?.sealedRev ?? undefined);
     let original = hashes;
     if (previous.hashes) {
@@ -160,7 +164,9 @@ export async function prepareProject(home, source, priorId, onExclude) {
       }
       else {
         if (!reuse) {
-          history = await forkHistory(join(home,lineage?.store ?? previous.store),target,head);
+          // Carry alternative versions after Main too, up to this room’s sealed journal tip.
+          const tip = lineage?.sealedTip ? journal[lineage.sealedTip - 1] : lineage?.sealedRev ? head : journal.at(-1);
+          history = await forkHistory(join(home,lineage?.store ?? previous.store),target,tip);
           unpublishedStore = target;
         }
         const records = (await history.log()).filter(r=>r.rev>=floor);
@@ -171,7 +177,15 @@ export async function prepareProject(home, source, priorId, onExclude) {
         await excludeIgnored(visible,tree);
         const narrowed = [...paths].some(name=> !Object.hasOwn(visible,name) ||
           name.split('/').some((_,i,parts)=>excluded.has(parts.slice(0,i+1).join('/'))));
-        start = await history.acceptSource(head,tree,author);
+        // An excluded path can exist only on an alternative created after Main.
+        // Give the narrower scope a fresh floor even when Main itself is unchanged.
+        if (narrowed && reuse) {
+          store = 'project-' + randomUUID();
+          const fork = join(home,store);
+          history = await forkHistory(join(home,lineage.store),fork,journal.at(-1));
+          unpublishedStore = fork;
+        }
+        start = await history.acceptSource(head,tree,author,narrowed);
         if (narrowed) floor=start.rev;
       }
       return history;
@@ -185,8 +199,8 @@ export async function prepareProject(home, source, priorId, onExclude) {
         if (db.prepare('SELECT id FROM projects WHERE key=?').get(key)?.id !== latest) {
           throw Error('Another room just opened for this project. Retry to use its accepted edits.');
         }
-        if (lineage && previous.id === latest) db.prepare('UPDATE lineages SET sealedRev=? WHERE id=?').run(head.rev,previous.id);
-        db.prepare('INSERT INTO lineages VALUES(?,?,?,NULL,?,?)').run(id,store,floor,start.rev,start.oid);
+        if (lineage && previous.id === latest) db.prepare('UPDATE lineages SET sealedRev=?, sealedTip=? WHERE id=?').run(head.rev,previousTip,previous.id);
+        db.prepare('INSERT INTO lineages VALUES(?,?,?,NULL,?,?,NULL)').run(id,store,floor,start.rev,start.oid);
         db.prepare('INSERT INTO rooms VALUES(?,?,?,?)').run(id,key,basename(storage),JSON.stringify(hashes));
         db.prepare('INSERT OR REPLACE INTO projects VALUES(?,?)').run(key,id);
         db.exec('COMMIT');

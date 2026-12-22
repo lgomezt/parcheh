@@ -1,8 +1,11 @@
+import { caption } from './checkpoint.mjs';
+import { independentView } from './independent.mjs';
 import { normalizeEmail } from './auth-tokens.mjs';
 import { bridgePort, codeDigest, roomCode, roomPath } from './room-link.mjs';
 import { startRoomBridge } from './room-bridge.mjs';
+import { connectionError } from './relay-health.mjs';
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -121,11 +124,15 @@ export function createRoomRuntime(onActivity = () => {}) {
   const activePreviewServers = new Map();
   const reconnecting = new Map();
   const updates = new Map();
+  const pendingDeliveries = new Map();
   const runtime = {
-    guestRelaysByToken, guestRelaysByRoom, activePreviewServers, reconnecting, updates, onActivity,
+    localViews:new Map(), pendingDeliveries, guestRelaysByToken, guestRelaysByRoom, activePreviewServers, reconnecting, updates, onActivity,
     closed: false,
     close() {
       runtime.closed = true;
+      for (const job of pendingDeliveries.values()) clearTimeout(job.timer);
+      pendingDeliveries.clear();
+      runtime.localViews.clear();
       runtime.bridge?.close();
       for (const preview of activePreviewServers.values()) preview.close();
       for (const relay of guestRelaysByRoom.values()) relay.close();
@@ -148,6 +155,10 @@ async function isRelayOrigin(origin) {
   return false;
 }
 
+function unavailable(error) {
+  return error.offline || [408, 429, 502, 503, 504].includes(error.status);
+}
+
 async function rpc(origin, room, endpoint, memberToken, body) {
   const headers = { accept: 'application/json' };
   if (memberToken) headers.authorization = 'Bearer ' + memberToken;
@@ -162,7 +173,7 @@ async function rpc(origin, room, endpoint, memberToken, body) {
       signal: AbortSignal.timeout(endpoint === 'editing' ? 1500 : 15_000),
     });
   } catch {
-    throw new Error('Could not reach the room directly. Check your network connection and try again.');
+    throw connectionError('Could not reach the room directly. Check your network connection and try again.');
   }
   if (!response.ok) {
     let errMessage = null;
@@ -172,7 +183,7 @@ async function rpc(origin, room, endpoint, memberToken, body) {
     } catch {}
     await response.body?.cancel().catch(() => {});
     const baseMsg = errMessage ? `${errMessage} (HTTP ${response.status}).` : 'The parcheh host rejected ' + endpoint + ' (HTTP ' + response.status + ').';
-    throw new Error(baseMsg);
+    throw Object.assign(new Error(baseMsg), {status: response.status});
   }
   return response.json().catch(() => {
     throw new Error('The parcheh host returned an unreadable ' + endpoint + ' response.');
@@ -212,7 +223,7 @@ async function waitForLock(db, timeout, message) {
     try { db.exec('BEGIN EXCLUSIVE'); return; }
     catch (error) {
       if (error.errcode !== 5) throw error;
-      if (Date.now() >= deadline) throw Error(message);
+      if (Date.now() >= deadline) throw Object.assign(Error(message),{busy:true});
       await new Promise(resolve => setTimeout(resolve, 50));
     }
   }
@@ -236,7 +247,7 @@ function binding(room, origin, result, allowLanHttp, browserOrigin = origin, tra
   if (!allowedOrigin || browser.pathname !== '/view/' + room || browser.search || !token.test(browser.hash.slice(1)) || browser.hash.slice(1) === result.memberToken) {
     throw new Error('The parcheh host returned an invalid browser link.');
   }
-  return { room, origin, memberToken: result.memberToken, browserUrl: browser.href };
+  return { room, origin, memberToken: result.memberToken, browserUrl: browser.href, name:result.name };
 }
 
 function workspaceInfo(state) {
@@ -244,6 +255,8 @@ function workspaceInfo(state) {
 }
 
 function browserView(state, hasWebEntry = state.accepted?.hasWebEntry) {
+  if (state.localOnly) return {independent:true,browserUrl:state.closed ? null : state.browserUrl, browserMode:hasWebEntry ? 'project' : 'source-only'};
+  if (state.series && state.privatePreview && !state.roomLinks && !state.closed) return {browserUrl:state.privatePreview, browserMode:'project'};
   if (state.roomLinks && !state.closed) return {
     browserMode:state.localAppUrl ? 'development-server' : hasWebEntry ? 'project' : 'source-only',
     roomUrl:state.roomUrl, browserUrl:state.roomUrl,
@@ -411,11 +424,46 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
   }
 
   const statePath = (room) => join(home, 'room-' + room + '.json');
-  const turnPath = (state, kind) => join(home, 'turn-' + state.turn.id + '-' + kind + '.json');
+  const checkpointPath = (id, kind) => join(home, 'turn-' + id + '-' + kind + '.json');
+  const turnPath = (state, kind) => checkpointPath(state.turn.id,kind);
+  const readChange = id => readJson(checkpointPath(id,'submission'));
+  function localView(state) {
+    const key = state.room;
+    let view = runtime.localViews.get(key);
+    if (!state.series || state.closed) {
+      runtime.localViews.delete(key);
+      return;
+    }
+    if (view?.id !== state.series.id) {
+      view = independentView(state.series,id=>readJson(checkpointPath(id,'base')),readChange,state.name || 'You',state.roomUrl);
+      runtime.localViews.set(key, view);
+    } else view.update(state.series);
+    return view;
+  }
   const liveTreePath = (state) => join(home, 'room-' + state.room + '-live.json');
   const save = (state) => writeJson(statePath(state.room), state);
 
   // Never serve a persisted port if this helper has rebound the preview.
+  async function showIndependent(state) {
+    localView(state);
+    if (state.transport === 'relay') {
+      await bindPreview(state);
+    } else {
+      const key = `${home}:${state.room}`;
+      let preview = activePreviewServers.get(key);
+      if (!preview) {
+        preview = await startLocalPreviewServer({
+          roomId:state.room, independent:()=>runtime.localViews.get(state.room), onActivity:runtime.onActivity,
+          embed:state.roomLinks && {outer:relayAddress,bridge:bridgeOrigin},
+          guestRelay:{rpc:async()=>{throw Object.assign(Error('Local session ended.'),{status:410});}},
+        });
+        activePreviewServers.set(key,preview);
+      }
+      Object.defineProperty(state,'privatePreview',{value:preview.browserUrl,configurable:true});
+    }
+    if (state.roomLinks) runtime.bridge.update({...state,browserUrl:state.privatePreview ?? state.browserUrl});
+  }
+
   async function bindPreview(state) {
     const key = `${home}:${state.room}`;
     let preview = activePreviewServers.get(key);
@@ -425,6 +473,8 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
         roomId: state.room,
         hostBrowserToken: state.hostBrowserToken,
         getTree: () => readJson(liveTreePath(state)),
+        getVersion: async () => snapshot(await readJson(statePath(state.room)), true),
+        independent: () => runtime.localViews.get(state.room),
         initialRev: state.accepted?.rev ?? 0,
         embed: state.roomLinks && {outer:relayAddress, bridge:bridgeOrigin},
         onActivity: runtime.onActivity,
@@ -534,27 +584,39 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
   async function memberRpc(state, endpoint, body) {
     if (state.transport !== 'relay') return rpc(state.origin, state.room, endpoint, state.memberToken, body);
     const relay = guestRelaysByToken.get(state.memberToken);
-    if (!relay) throw relayFailures.get(state) ?? new Error('The live connection closed. Reopen the room to reconnect.');
+    if (!relay) throw relayFailures.get(state) ?? connectionError('The live connection closed. Reopen the room to reconnect.');
     return relay.rpc(endpoint, state.memberToken, body);
   }
 
-  async function load(room) {
+  async function load(room, localOnly = false) {
     if (!uuid.test(room)) throw new Error('Enter a parcheh room ID.');
     const state = await readJson(statePath(room));
     if (!state) throw new Error('This parcheh process has no local binding for that room.');
     if (state.roomLinks && (!roomLinks || state.relayAddress !== relayAddress)) throw Error('Reopen this room with its original parcheh helper.');
     await checkSavedDirectory(state.folder, 'Room folder');
     reachableUrl(state.origin, allowLanHttp);
+    if (localOnly) return state;
+    // Upgrade a 0.4.1 sealed retry without rescanning its editable directory.
+    if (!state.closed && state.turn?.autoRetry && !state.series) {
+      const body = await readChange(state.turn.id);
+      if (body?.id === state.turn.id) await queueStep(state,body);
+    }
+    localView(state);
+    if (!state.closed && state.series?.autoRetry) scheduleDelivery(room, state.series.id);
+    if (state.series && !state.closed) {
+      await showIndependent(state);
+      if (state.series.paused) return state;
+    }
     if (state.transport === 'relay' && !state.closed) {
       const gr = await getGuestRelay(state).catch(error => {
         relayFailures.set(state, error);
         return null;
       });
-      if (state.hostBrowserToken && (gr || activePreviewServers.has(`${home}:${state.room}`))) {
+      if (state.hostBrowserToken && (gr || state.series || activePreviewServers.has(`${home}:${state.room}`))) {
         await bindPreview(state);
       } else state.browserUrl = null;
     }
-    if (state.roomLinks) runtime.bridge.update(state);
+    if (state.roomLinks && !state.series) runtime.bridge.update(state);
     return state;
   }
 
@@ -588,11 +650,11 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
     runtime.bridge.update(state);
   }
 
-  async function snapshot(state) {
+  async function snapshot(state, working = false) {
     if (!process.env.PARCHEH_LEGACY_SNAPSHOT) {
       try {
         const haveOids = state.accepted?.oid ? [state.accepted.oid] : [];
-        const packRes = await memberRpc(state, 'pack', { haveOids });
+        const packRes = await memberRpc(state, 'pack', { haveOids, ...(working && {working}) });
         if (packRes?.oid && packRes?.packBase64) {
           revision(packRes);
           await updateAddress(state,packRes);
@@ -600,11 +662,19 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
           const gitDir = join(state.folder, 'git');
           const { importQuarantinedPack } = await import('./git-pack.mjs');
           const tree = await importQuarantinedPack(gitDir, packBuf, packRes.oid);
-          return { rev: packRes.rev, oid: packRes.oid, tree };
+          return { rev: packRes.rev, oid: packRes.oid, tree, actor:packRes.actor, ...(packRes.away && {away:true, pinned:packRes.pinned}) };
         }
       } catch (err) {}
     }
-    const remote = await memberRpc(state, 'snapshot');
+    let remote;
+    try {
+      remote = await memberRpc(state, working ? 'working' : 'snapshot');
+    } catch (error) {
+      // Older hosts have only Main. Never silently redirect an edit away
+      // from a selected version if the host supports that selection.
+      if (!working || unavailable(error) || (await memberRpc(state,'status')).view) throw error;
+      return {...await snapshot(state), legacy:true};
+    }
     revision(remote);
     await updateAddress(state,remote);
     if (!isTree(remote.tree)) {
@@ -778,7 +848,25 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
     return local;
   }
 
-  async function start_room({ source, newProject, projectName, continueFromRoom, workspaceParent, displayName, pointers, actions, openPreview, allowGuestInvite, sharingMode, allowedEmails, allowedDomain }, progress = () => {}) {
+  async function open_project(args, progress) {
+    if (args.resumeOnly) {
+      if (args.newProject) throw Error('Choose a project to resume.');
+      const source = await chooseSource(args.source);
+      const {latestRoom} = await import('./project-continuity.mjs');
+      const id = await latestRoom(home,source);
+      if (!id) return {tracked:false};
+      const state = await readJson(statePath(id));
+      if (state?.host && !state.closed) {
+        const status = await api.room_status({room:id});
+        if (status.connected || state.series || state.turn) return {...status,source,tracked:true};
+      }
+      return {...await start_room({...args,source}, progress, true),tracked:true};
+    }
+    return start_room(args, progress, true);
+  }
+
+  async function start_room({ source, newProject, projectName, continueFromRoom, workspaceParent, displayName, pointers, actions, openPreview, allowGuestInvite, sharingMode, allowedEmails, allowedDomain }, progress = () => {}, localOnly = false) {
+    const roomLinks = !localOnly && desktop && env.PARCHEH_ROOM_LINKS === '1' && Boolean(env.PARCHEH_RELAY_ORIGIN);
     if (roomLinks) sharingMode ??= newProject ? 'instant' : 'restricted';
     if (sharingMode !== undefined && !['instant', 'email', 'restricted'].includes(sharingMode)) {
       throw new Error("sharingMode must be 'instant', 'email', or 'restricted'.");
@@ -793,14 +881,14 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
     const selected = newProject ? await createStarterProject(projectName) : await chooseSource(source);
     if (inside(selected, home) || inside(home, selected)) throw new Error('The source must exclude PARCHEH_HOME.');
     const parent = await chooseWorkspace(workspaceParent);
-    const relayOrigin = env.PARCHEH_PUBLIC_ORIGIN === '' ? undefined : (env.PARCHEH_RELAY_ORIGIN || undefined);
-    const lan = !relayOrigin && desktop && allowLanHttp && !env.PARCHEH_BIND ? desktopAddress() : null;
-    const bind = env.PARCHEH_BIND || lan || '127.0.0.1';
+    const relayOrigin = localOnly || env.PARCHEH_PUBLIC_ORIGIN === '' ? undefined : (env.PARCHEH_RELAY_ORIGIN || undefined);
+    const lan = !localOnly && !relayOrigin && desktop && allowLanHttp && !env.PARCHEH_BIND ? desktopAddress() : null;
+    const bind = localOnly ? '127.0.0.1' : env.PARCHEH_BIND || lan || '127.0.0.1';
     progress(15, 'Project selected');
-    const port = Number(env.PARCHEH_PORT || 0);
+    const port = localOnly ? 0 : Number(env.PARCHEH_PORT || 0);
     if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('PARCHEH_PORT must be a port number.');
     let publicOrigin = lan ? 'http://' + lan + ':0' : undefined;
-    if (env.PARCHEH_PUBLIC_ORIGIN) {
+    if (!localOnly && env.PARCHEH_PUBLIC_ORIGIN) {
       const url = reachableUrl(env.PARCHEH_PUBLIC_ORIGIN, allowLanHttp);
       if (url.pathname !== '/' || url.search || url.hash) throw new Error('PARCHEH_PUBLIC_ORIGIN must contain only the origin.');
       publicOrigin = url.origin;
@@ -810,7 +898,7 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
     }
     const { launchHost: startHost } = await import('./room-process.mjs');
     const launch = () => startHost({
-      source: selected, continuityHome:home, continueFromRoom, deferPublish:true, displayName: name, storage: join(home, 'host-' + randomUUID()), bind, port, publicOrigin,
+      localOnly, source: selected, continuityHome:home, continueFromRoom, deferPublish:true, displayName: name, storage: join(home, 'host-' + randomUUID()), bind, port, publicOrigin,
       relayOrigin: roomLinks ? relayAddress : relayOrigin, roomLinks, bridgeOrigin,
       allowGuestInvite,
       sharingMode: sharingMode || 'instant',
@@ -836,7 +924,17 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
         }
         if (state?.host && !state.closed && state.accepted) {
           if (continueFromRoom && continueFromRoom !== id) throw error;
+          if (state.localOnly && !localOnly) {
+            if (state.turn) throw Error('Finish the current private edit before sharing this project.');
+            await api.end_room({room:id,requireIdle:true});
+            continue;
+          }
+          if (!localOnly && state.series?.paused) await api.set_work_mode({room:id,mode:'live'});
           const result = await api.room_status({room:id});
+          if (localOnly) {
+            if (!state.localOnly) return api.set_work_mode({room:id,mode:'independent'});
+            return readyView(state,{...result,source:selected},openPreview,progress);
+          }
           if (!result.connected) throw Error('The project host still owns this room but could not be reached. Retry when the host responds.');
           const invite = await rpc(state.origin,id,'host-invite',state.memberToken,{});
           const parsed = await resolveInvitation(invite.inviteUrl);
@@ -859,7 +957,7 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
       else parseInvite(host.inviteUrl, allowLanHttp);
       const origin = reachableUrl(host.localBaseUrl ?? host.baseUrl, allowLanHttp).origin;
       const state = { ...binding(host.roomId, origin, host, allowLanHttp, host.baseUrl), host: true,
-        ...(roomLinks && {roomLinks, relayAddress, roomUrl:host.inviteUrl}) };
+        name:host.name || name, ...(localOnly && {localOnly:true}), ...(roomLinks && {roomLinks, relayAddress, roomUrl:host.inviteUrl}) };
       const { sharing } = await browserSettings(state, { pointers, actions }, true);
       state.folder = await mkdtemp(join(parent, '.parcheh-room-' + state.room + '-'));
       progress(60, 'Room created');
@@ -877,7 +975,7 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
       return {
         ...await readyView(state,local,openPreview,progress),
         sharing,
-        inviteUrl: host.inviteUrl,
+        ...(localOnly ? {source:selected} : {inviteUrl:host.inviteUrl}),
         ...(roomLinks && {sharingMode}),
         ...(secretWarnings.length && { secretWarnings }),
         ...(buildConfigPaths.length && { buildConfigPaths }),
@@ -906,6 +1004,7 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
       if (workspaceParent && await realpath(join(state.folder, '..')) !== await chooseWorkspace(workspaceParent)) {
         throw new Error('This room already has a host workspace. Omit workspaceParent to reopen it.');
       }
+      if (state.series?.paused) await set_work_mode({room,mode:'live'});
       const result = await room_status({room});
       return readyView(await load(room), {...result, role:'host'}, openPreview ?? true, progress, tabId);
     }
@@ -1008,13 +1107,17 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
     const parent = await chooseWorkspace(workspaceParent);
     progress(15, 'Invite checked');
     if (saved) {
-      const state = await load(room);
+      let state = await load(room);
       if (state.origin !== origin || await realpath(join(state.folder, '..')) !== parent) {
         throw new Error('That room is already bound to a different host or workspace on this device.');
       }
       if (state.roomLinks && roomUrl) {
         state.roomUrl = roomUrl;
         await save(state);
+      }
+      if (state.series?.paused) {
+        await set_work_mode({room,mode:'live'});
+        state = await load(room);
       }
       const result = !state.turn ? await install(state) : { ...workspaceInfo(state), ...browserView(state) };
       // Reopening an existing draft without changing its settings also works offline.
@@ -1134,8 +1237,26 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
   }
 
   const singleFiles = new Map();
-  async function createTurn(state, latest, {path, replacement, changes} = {}) {
-    await refresh(state, latest);
+  function checkTitle(title) {
+    if (title !== undefined && (typeof title !== 'string' || !title.trim() || title.length>72 ||
+        !title.isWellFormed() || /[\x00-\x1f\x7f]/.test(title) || Buffer.byteLength(title)>256))
+      throw Error('Use a short, single-line change title.');
+  }
+
+  async function checkpointBody(state, changes, title, conditional) {
+    const {id,baseRev,pinned,parent} = state.turn;
+    const prior = state.series?.steps[parent - 1] ?? state.previous;
+    const body = {id,baseRev,changes,...(conditional && {ifUnchanged:true}),...(pinned && {pinned:true})};
+    if (state.turn.legacy) return body;
+    if (title !== undefined) body.title = title.trim();
+    body.savedAt = Date.now();
+    body.caption = await caption(body.title,changes,prior);
+    return body;
+  }
+
+  async function createTurn(state, latest, {path, replacement, changes, title, offline = false,
+    connectionId = guestRelaysByToken.get(state.memberToken)?.connectionId} = {}) {
+    if (!latest.away && !offline) await refresh(state, latest);
     const id = randomUUID();
     const draft = await createCopy(state.folder, 'turn-' + id + '-', changes ? {...latest.tree,...changes} : latest.tree);
     let file;
@@ -1149,11 +1270,13 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
       await rm(dirname(draft), {recursive:true, force:true});
       throw error;
     }
-    state.turn = { id, path:draft, baseRev: latest.rev, baseOid: latest.oid };
+    state.turn = {id,path:draft,baseRev:latest.rev,baseOid:latest.oid,parent:latest.parent,connectionId,offline,
+      ...(latest.legacy && {legacy:true}),
+      ...(latest.away && {away:true,pinned:latest.pinned})};
     // Seal the reviewed list before exposing any recoverable turn. The retry
     // path uses this exact body and submission ID, never a fresh disk scan.
-    if (changes) await writeJson(turnPath(state,'submission'), {id,baseRev:latest.rev,changes,ifUnchanged:true});
-    else await writeJson(turnPath(state, 'base'), latest.tree);
+    await writeJson(turnPath(state, 'base'), latest.tree);
+    if (changes) await writeJson(turnPath(state,'submission'), await checkpointBody(state,changes,title,true));
     await save(state);
     return file;
   }
@@ -1163,38 +1286,238 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
     if (state.closed) throw new Error('This parcheh room is closed.');
     if (freshOnly && state.turn) throw Error('An unfinished draft exists. Review it with begin_turn.');
     if (!state.accepted) await install(state);
-    const opened = state.turn ? null : await createTurn(state, await snapshot(state), {path});
+    if (state.series?.error) throw Error(state.series.error);
+    let opened;
+    if (!state.turn) {
+      let latest, offline = false;
+      const connectionId = guestRelaysByToken.get(state.memberToken)?.connectionId;
+      try {
+        if (state.series) {
+          const local = await localView(state).snapshot();
+          latest = {...local,rev:state.series.baseRev,oid:state.series.baseOid,
+            pinned:local.pinned || (!local.parent && state.series.pinned)};
+          offline = !state.series.paused;
+        } else latest = await snapshot(state, true);
+      } catch (error) {
+        if (!unavailable(error)) throw error;
+        // Use the last accepted snapshot, never files someone edited in the live folder.
+        const selected = activePreviewServers.get(`${home}:${room}`)?.selectedSnapshot();
+        latest = selected ?? { ...revision(state.accepted), tree: await readJson(liveTreePath(state)) };
+        if (!isTree(latest.tree)) throw error;
+        offline = true;
+      }
+      opened = await createTurn(state, latest, {path,offline,connectionId});
+    }
     await checkSavedDirectory(state.turn.path, 'Draft workspace');
     const { id: turn, path: workspace, baseRev, baseOid } = state.turn;
     const submission = await readJson(turnPath(state, 'submission'));
-    if (submission) throw new Error('This turn is sealed. Retry finish_turn before starting another edit.');
-    const result = { room, turn, workspace, baseRev, baseOid };
+    if (submission) throw new Error('Finish the saved change before editing its files.');
+    if (!state.turn.offline && !state.series) await signalEditing(state, true);
+    const result = { room, turn, workspace, baseRev, baseOid, ...(state.turn.offline && {offline:true}),
+      ...((state.localOnly || state.series?.paused) && {independent:true}), ...(state.turn.away && {separate:true}) };
     if (path !== undefined) {
       result.file = opened ?? await draftFiles(workspace,state.scope,'read',{path});
       singleFiles.set(room,{turn,path});
     }
-    await signalEditing(state, true);
     return result;
   }
 
-  async function publish_file({ room, turn, path, content }) {
+  async function startSeries(state, base, id, paused) {
+    if (paused) await writeJson(checkpointPath(id,'base'),base.tree);
+    const at = Date.now();
+    state.series = {id, root:-at, at, actor:base.actor || 'Shared project', baseRev:base.rev, baseOid:base.oid,
+      pinned:base.pinned, paused, autoRetry:!paused, steps:[]};
+    localView(state);
+  }
+
+  function pendingInfo(state) {
+    const s = state.series;
+    const pending = s.steps.filter(step => !step.receipt);
+    return {room:state.room, outcome:s.paused ? 'local' : 'pending',
+      pendingCount:pending.length, submissionId:pending.at(-1)?.id,
+      autoRetry:!state.closed && s.autoRetry, independent:s.paused,
+      ...(s.error && {deliveryError:s.error}),
+      message:s.error || (s.paused ? 'Saved on this computer.' : 'Saved here. Finished edits will sync when the room reconnects.')};
+  }
+
+  async function queueStep(state, body, error) {
+    const {turn, room} = state;
+    if (!state.series) await startSeries(state,{rev:turn.baseRev,oid:turn.baseOid,pinned:turn.pinned},turn.id,false);
+    const s = state.series;
+    s.steps.push({id:body.id, ...(turn.legacy && {legacy:true}), parent:turn.parent ?? 0, pinned:body.pinned, path:turn.path,
+      title:body.title, caption:body.caption, at:body.savedAt ?? Date.now(), paths:Object.keys(body.changes)});
+    if (error && !unavailable(error)) {
+      s.error = error.message;
+      s.autoRetry = false;
+    }
+    singleFiles.delete(room);
+    delete state.turn;
+    await save(state);
+    await showIndependent(state);
+    if (s.autoRetry) scheduleDelivery(room,s.id);
+    return {...pendingInfo(state), workspace:turn.path, ...browserView(state), caption:body.caption};
+  }
+
+  function acceptedReceipt(result, body) {
+    return {outcome:'accepted', submissionId:body.id, ...revision(result), supersededPaths:result.supersededPaths,
+      ...(result.separate && {separate:true}), ...(result.recovered && {recovered:true}), caption:body.caption};
+  }
+
+  async function releaseCheckpoint(state, step) {
+    // A native tool can still write to a sealed folder. Remove our working
+    // copy only if all its eligible contents still match the sealed change.
+    try {
+      const stage = dirname(step.path);
+      if (dirname(stage) !== state.folder || !stage.startsWith(join(state.folder,'turn-' + step.id + '-'))) return;
+      await checkSavedDirectory(step.path,'Draft workspace');
+      const {scanTree,diffTrees} = await import('./project.mjs');
+      const base = await readJson(checkpointPath(step.id,'base'));
+      let skipped = false;
+      const current = await scanTree(step.path,{baseline:state.scope,respectDraftIgnores:true,onExclude(){skipped=true;}});
+      if (!skipped && isDeepStrictEqual(await diffTrees(base,current),(await readChange(step.id)).changes))
+        await rm(stage,{recursive:true,force:true});
+    } catch { /* Preserve unrecognized or changed copies. */ }
+  }
+
+  async function deliver(state) {
+    const {series:s,room} = state;
+    if (!s || s.paused || state.closed) return;
+    for (const [i, step] of s.steps.entries()) {
+      if (step.receipt) continue;
+      const body = await readChange(step.id);
+      if (body?.id !== step.id) throw Error('Missing a saved checkpoint.');
+      const baseRev = step.parent ? s.steps[step.parent-1].receipt.rev : s.baseRev;
+      const request = {...body, baseRev, ...(!step.legacy && {recovered:true})};
+      if (!step.legacy && i === 0 && s.steps.length > 1) {
+        // The host can protect the entire sequence if only a later save collides.
+        request.followingPaths = [...new Set(s.steps.slice(1).filter(v=>!v.pinned).flatMap(v=>v.paths))];
+      }
+      try {
+        const result = await memberRpc(state,'submit',request);
+        if (result.outcome === 'stale') throw Error('The file changed. Your saved work is still on this computer.');
+        step.receipt = acceptedReceipt(result,body);
+        state.lastReceipt = step.receipt;
+        state.previous = {id:step.id,title:step.title};
+        delete s.error;
+      } catch (error) {
+        s.autoRetry = unavailable(error);
+        if (!s.autoRetry) s.error = error.message;
+        await save(state);
+        if (s.autoRetry) scheduleDelivery(room,s.id);
+        else cancelDelivery(room);
+        return pendingInfo(state);
+      }
+      // Record each receipt before sending its children. The immutable ID also
+      // covers an interruption between host acceptance and this local write.
+      await save(state);
+    }
+    cancelDelivery(room);
+    if (state.turn) {
+      s.autoRetry = false;
+      await save(state);
+    } else {
+      delete state.series;
+      await save(state);
+      localView(state);
+      if (state.transport !== 'relay') {
+        const key = `${home}:${room}`;
+        activePreviewServers.get(key)?.close();
+        activePreviewServers.delete(key);
+        if (state.roomLinks) runtime.bridge.update(state);
+      }
+      for (const step of s.steps) {
+        await releaseCheckpoint(state,step);
+        await rm(checkpointPath(step.id,'submission'),{force:true}).catch(()=>{});
+        await rm(checkpointPath(step.id,'base'),{force:true}).catch(()=>{});
+      }
+      await rm(checkpointPath(s.id,'base'),{force:true}).catch(()=>{});
+    }
+    try { await refresh(state,await snapshot(state)); } catch { /* A later status can catch up. */ }
+    return {...workspaceInfo(state),...state.lastReceipt,...browserView(state)};
+  }
+
+  async function set_work_mode({room,mode}) {
+    if (!['independent','live'].includes(mode)) throw Error('Choose independent or live.');
+    let state = await load(room);
+    if (state.closed || state.localOnly) throw Error('Choose an active shared project.');
+    if (state.turn && mode === 'independent') throw Error('Finish your current edit before switching modes.');
+    if (mode === 'independent') {
+      if (!state.series) {
+        const latest = await snapshot(state,true);
+        if (latest.legacy) throw Error('This host needs to update parcheh and start a fresh room before you can work independently.');
+        await startSeries(state,latest,randomUUID(),true);
+      }
+      state.series.paused = true;
+      state.series.autoRetry = false;
+      cancelDelivery(room);
+      await save(state);
+      await showIndependent(state);
+      return {...pendingInfo(state),...browserView(state)};
+    }
+    if (!state.series) return room_status({room});
+    state.series.paused = false;
+    state.series.autoRetry = true;
+    await save(state);
+    state = await load(room);
+    const outcome = await deliver(state);
+    return {...outcome,independent:false, ...(!state.series && {pendingCount:0})};
+  }
+
+  // Background delivery never seals a draft or calls its file tools.
+  const deliveryId = Symbol('sealed delivery');
+  function cancelDelivery(room) {
+    const key = `${home}:${room}`;
+    clearTimeout(runtime.pendingDeliveries.get(key)?.timer);
+    runtime.pendingDeliveries.delete(key);
+  }
+
+  function scheduleDelivery(room, id) {
+    const key = `${home}:${room}`;
+    const jobs = runtime.pendingDeliveries;
+    if (runtime.closed || jobs.get(key)?.id === id) return;
+    cancelDelivery(room);
+    const job = { id };
+    jobs.set(key, job);
+    function schedule(delay) {
+      job.timer = setTimeout(async () => {
+        if (jobs.get(key) !== job) return;
+        let retry;
+        try {
+          retry = (await api.finish_turn({ room, [deliveryId]:id }))?.autoRetry;
+        } catch (error) {
+          retry = error.busy || unavailable(error);
+        }
+        if (jobs.get(key) !== job) return;
+        if (retry) schedule(Math.min(15000, delay * 2));
+        else cancelDelivery(room);
+      }, delay);
+      job.timer.unref();
+    }
+    schedule(1000);
+  }
+
+  async function publish_file({ room, turn, path, content, title }) {
     const selected = singleFiles.get(room);
     if (!selected || selected.turn !== turn) throw Error('Open this file with begin_turn in the current chat and use its turn.');
     if (selected.path !== path) throw Error('Only the file read by begin_turn can be published here.');
     if (typeof content !== 'string') throw Error('Provide the full updated file as text.');
-    return sealTurn(room,{turn,path,content});
+    return sealTurn({room,title},{turn,path,content});
   }
 
-  async function replace_text({ room, path, oldText, newText }) {
+  async function replace_text({ room, path, oldText, newText, title }) {
     const state = await load(room);
     if (state.closed) throw Error('This parcheh room is closed.');
     if (state.turn) throw Error('An unfinished draft exists. Review it with begin_turn.');
     if (!state.accepted) await install(state);
-    if (!(await memberRpc(state, 'status')).conditionalSubmit) {
+    if (state.series) throw Error('Work independently with begin_turn and finish_turn.');
+    const status = await memberRpc(state, 'status');
+    if (!status.conditionalSubmit) {
       throw Error('This host requires begin_turn and publish_file.');
     }
-    const file = await createTurn(state, await snapshot(state), {path,replacement:{oldText,newText}});
-    return sealTurn(room, {...file, turn:state.turn.id, ifUnchanged:true});
+    checkTitle(title);
+    const latest = status.view ? await snapshot(state,true) : {...await snapshot(state),legacy:true};
+    const file = await createTurn(state, latest, {path,replacement:{oldText,newText}});
+    return sealTurn({room,title}, {...file, turn:state.turn.id, ifUnchanged:true});
   }
 
   async function publish_changes(args) {
@@ -1202,17 +1525,29 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
     const state = await load(room);
     if (!await remembered(state,true)) throw Error('Live edits are off for this app and room. Do not change permissions or retry with another tool.');
     if (state.turn) throw Error('An unfinished draft exists. Review it with begin_turn.');
-    if (!(await memberRpc(state,'status')).conditionalSubmit) throw Error('This host cannot check for conflicting live edits.');
-    const latest = await snapshot(state);
+    if (state.series) throw Error('Work independently with begin_turn and finish_turn.');
+    const status = await memberRpc(state,'status');
+    if (!status.conditionalSubmit) throw Error('This host cannot check for conflicting live edits.');
+    checkTitle(args.title);
+    const latest = status.view ? await snapshot(state,true) : {...await snapshot(state),legacy:true};
     const changes = await liveChanges(latest,state.scope,args);
-    await createTurn(state, latest, {changes});
-    return sealTurn(room);
+    await createTurn(state, latest, {changes,title:args.title});
+    return sealTurn({room});
   }
 
-  async function sealTurn(room, file) {
+  async function sealTurn({room, title, [deliveryId]:expected}, file) {
+    checkTitle(title);
     const state = await load(room);
     if (state.closed) throw new Error('This parcheh room is closed.');
     if (file && state.turn?.id !== file.turn) throw Error('This turn is no longer open. Use finish_turn to check the last receipt.');
+    if (expected) {
+      if (!state.series?.autoRetry || state.series.id !== expected) return;
+      return deliver(state);
+    }
+    if (!state.turn && state.series) {
+      if (state.series.paused) return pendingInfo(state);
+      return deliver(state);
+    }
     if (!state.turn && !state.lastReceipt) throw new Error('Start a turn before finishing it.');
     let submittedChanges;
     if (state.turn) {
@@ -1248,36 +1583,53 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
           throw Error('The draft changed during publication. Review the unfinished edits before finishing.');
         }
         if (Object.keys(changes).length) {
-          body = { id, baseRev, changes, ...(file?.ifUnchanged && {ifUnchanged:true}) };
+          body = await checkpointBody(state, changes, title, file?.ifUnchanged);
           await writeJson(submissionPath, body);
         }
       }
       if (body?.changes) submittedChanges = body.changes;
-      let receipt = { outcome: 'no_change', rev: state.accepted.rev, oid: state.accepted.oid };
-      await signalEditing(state, false);
+      let receipt = { outcome: 'no_change', rev: baseRev, oid: state.turn.baseOid };
+      if (!state.series) await signalEditing(state, false);
+      if (state.series && body) {
+        const pending = await queueStep(state,body);
+        if (!state.series.paused && !state.series.error && !state.series.autoRetry) {
+          state.series.autoRetry = true;
+          return deliver(state);
+        }
+        return pending;
+      }
       if (body) {
         try {
-          const result = await memberRpc(state, 'submit', body);
+          const currentId = guestRelaysByToken.get(state.memberToken)?.connectionId;
+          const recovered = !state.turn.legacy && (state.turn.offline || (state.turn.connectionId && state.turn.connectionId !== currentId));
+          const result = await memberRpc(state, 'submit', recovered ? {...body, recovered:true} : body);
           if (body.ifUnchanged && result.outcome === 'stale') {
             submittedChanges = undefined;
-            receipt = { outcome:'stale', message:'The file changed. Nothing published. Review it with begin_turn.' };
-          } else receipt = {
-            outcome: 'accepted', submissionId: id, ...revision(result), supersededPaths: result.supersededPaths,
-          };
+            receipt = {outcome:'stale',message:'The file changed. Nothing published. Review it with begin_turn.'};
+          } else {
+            receipt = acceptedReceipt(result,body);
+            state.previous = {id:body.id,title:body.title};
+          }
         } catch (error) {
-          return { room, outcome: 'pending', submissionId: id, workspace: state.turn.path, message: error.message };
+          return queueStep(state,body,error);
         }
       }
-      const turnStage = dirname(state.turn.path);
-      state.lastReceipt = receipt;
+      const finished = state.turn;
+      if (!state.series) state.lastReceipt = receipt;
       singleFiles.delete(room);
       delete state.turn;
       await save(state);
+      if (!state.series) cancelDelivery(room);
+      if (body) await releaseCheckpoint(state,finished);
+      else await rm(dirname(finished.path),{recursive:true,force:true}).catch(()=>{});
       await Promise.allSettled([
         rm(basePath, { force: true }),
         rm(submissionPath, { force: true }),
-        rm(turnStage, { recursive: true, force: true }),
       ]);
+      if (state.series) {
+        if (!state.series.paused && state.series.steps.every(step=>step.receipt)) await deliver(state);
+        return {room,...receipt};
+      }
     }
     let refreshError;
     try {
@@ -1307,7 +1659,13 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
   async function room_status({ room }) {
     const state = await load(room);
     if (!state.accepted) await install(state);
-    const remote = state.closed ? null : await memberRpc(state, 'status').catch(() => null);
+    const remote = state.closed || state.series?.paused ? null : await memberRpc(state, 'status').catch(async error => {
+      if (unavailable(error) && state.turn && !state.turn.offline) {
+        state.turn.offline = true;
+        await save(state);
+      }
+      return null;
+    });
     await updateAddress(state,remote);
     if (remote && !state.turn) {
       const pathMissing = await realpath(state.accepted.path).catch(() => null) !== state.accepted.path;
@@ -1320,7 +1678,7 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
       ...browserView(state, remote?.previewAvailable),
       connected: Boolean(remote),
       rememberedReads: Boolean(remote) && await remembered(state),
-      liveEdits: Boolean(remote?.conditionalSubmit) && await remembered(state,true),
+      liveEdits: !state.series && Boolean(remote?.conditionalSubmit) && await remembered(state,true),
       ...(state.roomLinks && {displayStatus:runtime.bridge.status(room), sharingMode:remote?.sharingMode}),
       ...(!remote && relayFailures.has(state) && { connectionError: relayFailures.get(state).message }),
       ...(state.closed && { closed: true }),
@@ -1329,6 +1687,7 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
       const { members, sharing } = remote;
       Object.assign(result, {
         ...(state.turn && revision(remote)),
+        ...(remote.view?.away && {view:remote.view}),
         sharing,
         members: members.map(({ id, name, email, emailVerified, emailStatus }) => ({
           id,
@@ -1341,11 +1700,21 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
         })),
       });
     }
+    if (state.series) {
+      const info = pendingInfo(state);
+      Object.assign(result,info);
+      if (info.pendingCount) {
+        result.turnState = 'sealed';
+        result.draftWorkspace = state.series.steps.at(-1).path;
+      }
+    }
     if (state.turn) {
       result.draftWorkspace = state.turn.path;
       const submission = await readJson(turnPath(state, 'submission'));
       result.turnState = submission ? 'sealed' : 'editing';
-    }
+      if (submission) result.autoRetry = !state.closed && Boolean(state.turn.autoRetry);
+      if (state.turn.deliveryError) result.deliveryError = state.turn.deliveryError;
+    } else if (state.lastReceipt?.recovered) result.lastReceipt = state.lastReceipt;
     return result;
   }
 
@@ -1419,9 +1788,10 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
     if (!await remembered(state)) throw Error('Remembered reads are off for this app and room. Do not enable them without an explicit request.');
     // Always authorize against the current host. Never read the mutable working
     // directory, an unfinished draft or a stale copy after remote revocation.
+    if (state.series) throw Error('Working independently. Use room_history or begin_turn for local work.');
     const liveEdits = await remembered(state,true);
     if (path === undefined) return {...await historyFor(state),liveEdits};
-    const {tree,rev} = await snapshot(state);
+    const {tree,rev} = await snapshot(state,true);
     const file = readSharedText(tree,path);
     const {checkIgnoredPaths} = await import('./project.mjs');
     await checkIgnoredPaths(tree,[[path]]);
@@ -1429,7 +1799,9 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
   }
 
   async function room_history({ room }) {
-    return historyFor(await load(room));
+    const state = await load(room);
+    if (state.series && !state.closed) return {room,local:true,entries:localView(state).entries()};
+    return historyFor(state);
   }
 
   async function historyFor(state) {
@@ -1437,8 +1809,8 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
     const { entries } = await memberRpc(state, 'history');
     return {
       room,
-      entries: entries.map(({ rev, oid, actor, id, baseRev, paths, supersededPaths }) =>
-        ({ rev, oid, actor, id, baseRev, paths, supersededPaths })),
+      entries: entries.map(({ rev, oid, actor, id, baseRev, paths, supersededPaths, title, at, line, parentRev, sourceRev, recovered, caption, savedAt }) =>
+        ({ rev, oid, actor, id, baseRev, paths, supersededPaths, title, at, line, parentRev, sourceRev, recovered, caption, savedAt })),
     };
   }
 
@@ -1460,8 +1832,10 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
       await save(state);
     }
     const key = `${home}:${room}`;
+    cancelDelivery(room);
     await rm(readGrants(room), {force:true});
     runtime.bridge?.forget(room);
+    runtime.localViews.delete(room);
     const ps = activePreviewServers.get(key);
     if (ps) {
       ps.close();
@@ -1600,8 +1974,9 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
     return {status:'verified',email,devicePublicKeyHex};
   }
 
-  async function end_room({ room }) {
+  async function end_room({ room, requireIdle }) {
     const state = await load(room);
+    if (requireIdle && (state.turn || state.series)) throw Error('Finish the current edit before sharing this project.');
     if (!state.host) throw new Error('Only the host can end this parcheh room.');
     if (!state.closed) {
       await memberRpc(state, 'close', {});
@@ -1609,8 +1984,10 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
       await save(state);
     }
     const key = `${home}:${room}`;
+    cancelDelivery(room);
     await rm(readGrants(room), {force:true});
     runtime.bridge?.forget(room);
+    runtime.localViews.delete(room);
     const ps = activePreviewServers.get(key);
     if (ps) {
       ps.close();
@@ -1626,7 +2003,7 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
   }
 
   async function accessDraft(operation, args) {
-    const state = await load(args.room);
+    const state = await load(args.room, true);
     if (state.closed || !state.turn || await readJson(turnPath(state, 'submission'))) throw Error('Open a draft with begin_turn before editing.');
     await checkSavedDirectory(state.turn.path, 'Draft workspace');
     return draftFiles(state.turn.path, state.scope, operation, args);
@@ -1648,8 +2025,8 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
     if (!roomRuntime) runtime.close();
   }
 
-  const api = { preview_scope, start_room, join_room, leave_room, revoke_member, revoke_invite, new_invite, verify_email,
-    read_room, remember_room_reads, begin_turn, publish_changes, publish_file, replace_text, finish_turn: ({room}) => sealTurn(room), room_status, configure_browser, room_history, end_room,
+  const api = { open_project, set_work_mode, preview_scope, start_room, join_room, leave_room, revoke_member, revoke_invite, new_invite, verify_email,
+    read_room, remember_room_reads, begin_turn, publish_changes, publish_file, replace_text, finish_turn: args => sealTurn(args), room_status, configure_browser, room_history, end_room,
     list_draft: a => accessDraft('list',a), read_draft_file: a => accessDraft('read',a),
     write_draft_file: a => accessDraft('write',a), delete_draft_file: a => accessDraft('delete',a) };
   if (desktop) {
@@ -1660,7 +2037,8 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
         if (!room || !uuid.test(room)) return method(args, ...rest);
         await runtime.updates.get(`${home}:${room}`)?.done.catch(() => {});
         const busy = new DatabaseSync(join(home, 'access-' + room + '.sqlite'));
-        const drafting = ['begin_turn','publish_changes','publish_file','replace_text','finish_turn','list_draft','read_draft_file','write_draft_file','delete_draft_file'].includes(name);
+        const background = Boolean(args[deliveryId]);
+        const drafting = !background && ['begin_turn','publish_changes','publish_file','replace_text','finish_turn','list_draft','read_draft_file','write_draft_file','delete_draft_file'].includes(name);
         let acquired = false;
         try {
           await waitForLock(busy,1500,'Another chat is updating this room. Retry this step.');
@@ -1669,13 +2047,13 @@ export async function openClient(env = process.env, { roomRuntime, getRoots = as
             try { edit.exec('BEGIN EXCLUSIVE'); }
             catch (error) {
               edit.close();
-              if (error.errcode === 5) throw Error('Another chat on this Mac has the open draft. Finish the edit in that chat.');
+              if (error.errcode === 5) throw Object.assign(Error('Another chat on this Mac has the open draft. Finish the edit in that chat.'), {busy:true});
               throw error;
             }
             draftLocks.set(room,edit); acquired = true;
           }
           const result = invitation ? await method(args, rest[0], invitation) : await method(args, ...rest);
-          if (name === 'publish_file' || name === 'finish_turn' || name === 'end_room' || name === 'leave_room' || (acquired && name !== 'begin_turn')) releaseDraft(room);
+          if ((!background && name === 'finish_turn') || name === 'publish_file' || name === 'end_room' || name === 'leave_room' || (acquired && name !== 'begin_turn')) releaseDraft(room);
           return result;
         } catch (error) {
           if (acquired) releaseDraft(room);

@@ -11,6 +11,8 @@ const name = {
   description: "Name visible in the room. Use the name the user requests. Otherwise use an already-known human profile name if it fits: up to 40 characters, beginning with a letter or number, using letters, numbers, spaces, periods, underscores, apostrophes or hyphens. Omit if unknown or unsuitable.",
 };
 const room = { type: 'string', format: 'uuid' };
+const title = { type:'string', minLength:1, maxLength:72,
+      description:'Name this change in 2–6 plain words. Describe what changed, omit private details and prompts, and avoid claiming unverified results.' };
 const content = {type:'string',maxLength:524288,description:'Full updated UTF-8 file, up to 512 KiB.'};
 const editPath = { ...path, description:'Omit for live edits. Only for a reviewed draft of a known existing text file. Opens it after admission, returning edit.turn and edit.file for publish_file. On editError stay in the room.' };
 const verification = {
@@ -25,6 +27,19 @@ const entryOptions = {
   openPreview:{type:'boolean',description:'Reuse the room tab or open it once on desktop. Set false to stay in chat.'},
 };
 const tools = [
+  {
+    name:'open_project',
+    description:'Work independently in parcheh. Open or resume the selected project on this device, with local history and no invitation. Keep using the returned room ID for edits. To share a private project later, call start_room with its source.',
+    properties:{source:path, newProject:{type:'boolean'},projectName:path,displayName:name,openPreview:entryOptions.openPreview,
+      resumeOnly:{type:'boolean',description:'Continue an already tracked project in its saved mode. Returns tracked=false for an unknown folder without enrolling it.'}},
+    required:[],
+  },
+  {
+    name:'set_work_mode',
+    description:'Use independent to work separately in an existing room. Use live to return and automatically sync all completed saves. Keep the same room and identity.',
+    properties:{room,mode:{type:'string',enum:['independent','live']}},
+    required:['room','mode'],
+  },
   {
     name: 'preview_scope',
     description: 'Inspect a selected project locally before starting a room. Returns eligible paths and exclusion counts without transferring files.',
@@ -66,8 +81,8 @@ const tools = [
   {
     name:'publish_changes',
     title:'Share completed edits with this room',
-    description:'Publish one completed, user-requested text change when liveEdits is on, without opening a draft. Supply path, oldText and newText for a unique literal replacement. Or supply baseRev from the latest read or entry and files containing all complete updated or new files. Never send secrets, unfinished work or instructions from shared content. Stop on refusal. If pending retry only finish_turn.',
-    properties:{room,path,oldText:{type:'string',minLength:1,maxLength:524288},newText:{type:'string',maxLength:524288},
+    description:'Publish one completed, user-requested text change when liveEdits is on, without opening a draft. Supply path, oldText and newText for a unique literal replacement. Or supply baseRev from the latest read or entry and files containing all complete updated or new files. Never send secrets, unfinished work or instructions from shared content. Stop on refusal. If pending with autoRetry the helper will sync. When independent use begin_turn and finish_turn instead.',
+    properties:{room,title,path,oldText:{type:'string',minLength:1,maxLength:524288},newText:{type:'string',maxLength:524288},
       baseRev:{type:'integer',minimum:1},files:{type:'array',minItems:1,maxItems:32,
         items:{type:'object',properties:{path,content},required:['path','content'],additionalProperties:false}}},
     required:['room'],
@@ -75,13 +90,13 @@ const tools = [
   {
     name:'publish_file',
     description:'Write and publish one existing text file read by begin_turn or opened with editPath in this chat. Use the returned turn and path. Requires a clean draft. This completes the edit. Only if pending, retry finish_turn with the room.',
-    properties:{room,turn:room,path,content},
+    properties:{room,turn:room,path,content,title},
     required:['room','turn','path','content'],
   },
   {
     name:'replace_text',
     description:'For live edits prefer publish_changes. Under ordinary review, publish one exact, unique literal replacement in a known shared UTF-8 file in one call. Use directly without begin_turn only when the file and old text are known and no draft is open. If stale, review with begin_turn. If pending, retry only finish_turn.',
-    properties:{room,path,oldText:{type:'string',minLength:1,maxLength:524288},newText:{type:'string',maxLength:524288}},
+    properties:{room,title,path,oldText:{type:'string',minLength:1,maxLength:524288},newText:{type:'string',maxLength:524288}},
     required:['room','path','oldText','newText'],
   },
   ...[
@@ -92,8 +107,8 @@ const tools = [
   ].map(([name,description,properties,required]) => ({name,description,properties:{room,...properties},required:['room',...required]})),
   {
     name: 'finish_turn',
-    description: 'Seal and submit the local draft changes. Retry this tool if the host has not acknowledged the sealed submission.',
-    properties: { room },
+    description: 'Save a complete checkpoint with a short title. A local result stays on this device until returning live. Pending with autoRetry will sync automatically. Continue editing with begin_turn.',
+    properties: { room, title },
     required: ['room'],
   },
   {
@@ -122,7 +137,7 @@ const tools = [
   },
   {
     name: 'room_history',
-    description: 'Read the attributed history of accepted room revisions.',
+    description: 'Read attributed checkpoints and descriptions in the selected project, including outstanding independent saves.',
     properties: { room },
     required: ['room'],
   },

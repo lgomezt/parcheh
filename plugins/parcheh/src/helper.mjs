@@ -250,7 +250,7 @@ export async function connectHelper({ home, env = process.env, getRoots = async 
   });
 
   const toolNames = [
-    'preview_scope', 'start_room', 'join_room', 'leave_room', 'revoke_member', 'revoke_invite', 'new_invite',
+    'open_project', 'set_work_mode', 'preview_scope', 'start_room', 'join_room', 'leave_room', 'revoke_member', 'revoke_invite', 'new_invite',
     'verify_email',
     'read_room', 'remember_room_reads', 'begin_turn', 'publish_changes', 'publish_file', 'replace_text', 'finish_turn', 'room_status', 'configure_browser', 'room_history', 'end_room',
     'list_draft', 'read_draft_file', 'write_draft_file', 'delete_draft_file',

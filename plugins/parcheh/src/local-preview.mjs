@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { embeddedShell, projectAsset, projectAssetBytes, projectAssetPolicy } from './project-assets.mjs';
+import { brandedShell, embeddedShell, projectAsset, projectAssetBytes, projectAssetPolicy } from './project-assets.mjs';
 
 function sameSecret(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -13,6 +13,8 @@ function sameSecret(a, b) {
 const assets = new Map([
   ['/project.js', 'project.js'],
   ['/invite.mjs', 'invite.mjs'],
+  ['/history.mjs', 'history.mjs'],
+  ['/history.css', 'history.css'],
   ['/display-name.mjs', new URL('./display-name.mjs', import.meta.url)],
   ['/join.js', 'join.js'],
   ['/browser-handoff.mjs', 'browser-handoff.mjs'],
@@ -43,18 +45,19 @@ async function jsonBody(req, limit = 4096) {
   }
 }
 
-export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTree, initialRev, guestRelay, onActivity, embed, synchronize }) {
+export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTree, getVersion, independent, initialRev, guestRelay, onActivity, embed, synchronize }) {
   const localBrowserToken = randomBytes(32).toString('base64url');
-  let currentRev = initialRev;
+  let currentRev = initialRev, visiting;
   let assetToken = randomBytes(32).toString('base64url');
 
   function assetPrefix() {
+    if (visiting) return visiting.prefix;
     return `/project-assets/${roomId}/${assetToken}/${currentRev}/`;
   }
 
   const pointerStreams = new Set();
   function pushPointers({rev, pointers}) {
-    if (rev !== currentRev || !pointerStreams.size) return;
+    if (independent?.() || rev !== (visiting?.rev ?? currentRev) || !pointerStreams.size) return;
     const line = JSON.stringify({rev, pointers}) + '\n';
     for (const stream of pointerStreams) {
       if (stream.blocked) stream.latest = line;
@@ -80,7 +83,7 @@ export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTre
 
       const isAsset = path === '/app-bridge.mjs' || path.startsWith('/project-assets/');
       if (embed && req.method === 'GET' && path === '/embed/' + roomId && req.headers['sec-fetch-dest'] === 'iframe') {
-        return await embeddedShell(res, shellPolicy, embed);
+        return await embeddedShell(res, brandedShell(shellPolicy,'http://'+host), embed);
       }
       const isTopLevelViewNavigation = req.method === 'GET' &&
         path === '/view/' + roomId &&
@@ -101,7 +104,7 @@ export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTre
       if (req.method === 'GET') {
         if (path === '/view/' + roomId) {
           const data = await readFile(new URL('project.html', new URL('../web/v2/', import.meta.url)));
-          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': shellPolicy });
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': brandedShell(shellPolicy,'http://'+host) });
           return res.end(data);
         }
         if (path === '/app-bridge.mjs') {
@@ -118,7 +121,7 @@ export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTre
           const data = typeof file === 'string'
             ? await readFile(new URL(file, new URL('../web/v2/', import.meta.url)))
             : await readFile(file);
-          res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'content-security-policy': shellPolicy });
+          res.writeHead(200, { 'content-type': path.endsWith('.css') ? 'text/css' : 'text/javascript; charset=utf-8', 'content-security-policy': shellPolicy });
           return res.end(data);
         }
         if (inviteBrandAssets.has(path)) {
@@ -130,7 +133,7 @@ export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTre
         if (path.startsWith(`/project-assets/${roomId}/`)) {
           const prefix = assetPrefix();
           if (path.startsWith(prefix)) {
-            const tree = await getTree();
+            const tree = visiting?.tree ?? await getTree();
             const file = tree ? projectAsset(tree, path.slice(prefix.length)) : null;
             if (!file) {
               res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
@@ -181,8 +184,25 @@ export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTre
           return;
         }
 
+        const local = independent?.();
+        if (local && route !== 'config') {
+          const result = await local.request(routeWithQuery,req.method === 'POST' ? await jsonBody(req) : undefined);
+          res.writeHead(200, {'content-type':'application/json'});
+          return res.end(JSON.stringify(result));
+        }
         if (req.method === 'GET' && route === 'config') {
-          const configRes = await guestRelay.rpc('config', hostBrowserToken);
+          const configRes = local ? await local.request('config') : await guestRelay.rpc('config', hostBrowserToken);
+          // Historical views never roll the accepted Main directory backwards.
+          if (configRes.away) {
+            const view = visiting?.rev === configRes.rev ? visiting : local ? await local.snapshot() : await getVersion();
+            if (view.rev !== configRes.rev || !view.away) throw Object.assign(Error('Version changed.'), {status:409});
+            const nonce = randomBytes(32).toString('base64url');
+            visiting = {...view, prefix:`/project-assets/${roomId}/${nonce}/${view.rev}/`};
+            const entryUrl = Object.hasOwn(view.tree,'index.html') ? visiting.prefix+'index.html' : null;
+            res.writeHead(200, {'content-type':'application/json'});
+            return res.end(JSON.stringify({...configRes, entryUrl}));
+          }
+          visiting = undefined;
           if (configRes.rev > currentRev) await synchronize(configRes.rev);
           if (configRes.rev !== currentRev) throw Object.assign(Error('Synchronizing the project.'), {status:503});
           const tree = await getTree();
@@ -226,6 +246,7 @@ export async function startLocalPreviewServer({ roomId, hostBrowserToken, getTre
     browserUrl: `http://127.0.0.1:${port}/view/${roomId}#${localBrowserToken}`,
     port,
     pushPointers,
+    selectedSnapshot: () => visiting,
     setRevision(rev) {
       if (rev <= currentRev) return;
       currentRev = rev;

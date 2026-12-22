@@ -234,7 +234,8 @@ function openProject(roomId, settings) {
     project = next;
     if (previous?.rev !== next.rev) resetBridge();
 
-    let url = app ? new URL(app.href) : null;
+    const useApp = app && !next.away;
+    let url = useApp ? new URL(app.href) : null;
     let bridgeToken;
     if (url) {
       const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -265,12 +266,12 @@ function openProject(roomId, settings) {
     frame.title = url ? 'Project' : 'Room canvas';
     navigation = {
       href,
-      origin: app ? url.origin : 'null',
-      projectDirectory: !url || app ? null : new URL('.', url).pathname,
+      origin: useApp ? url.origin : 'null',
+      projectDirectory: !url || useApp ? null : new URL('.', url).pathname,
       challenge: null,
       bridgeToken: bridgeToken || null,
     };
-    frame.setAttribute('sandbox', app ? 'allow-scripts allow-same-origin allow-forms' : 'allow-scripts');
+    frame.setAttribute('sandbox', useApp ? 'allow-scripts allow-same-origin allow-forms' : 'allow-scripts');
     if (url) {
       frame.src = url.href;
       frame.removeAttribute('srcdoc');

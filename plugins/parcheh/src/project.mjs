@@ -24,30 +24,32 @@ function identity(value, kind) {
   return value;
 }
 
-function submissionDigest(baseRev, changes, author, ifUnchanged) {
+function submissionDigest(baseRev, changes, author, pinned, title, ifUnchanged) {
   const hash = createHash('sha256').update(JSON.stringify([baseRev, author]));
+  // Preserve existing retry digests for untitled Main submissions.
+  if (pinned || title) hash.update(JSON.stringify({pinned, title}));
   if (ifUnchanged) hash.update('ifUnchanged');
   for (const change of changes) hash.update(JSON.stringify(change));
   return hash.digest('hex');
 }
 
-function receipt({ rev, oid, supersededPaths }) {
-  return { rev, oid, supersededPaths };
+function receipt({ rev, oid, supersededPaths, line, recovered }) {
+  return { rev, oid, supersededPaths, ...(line && {separate:true}), ...(recovered && {recovered:true}) };
 }
 
 async function records(storage) {
   const ref = await atStore(storage, ['show-ref', '--verify', '--hash', HEAD], [], [0, 128]);
   if (ref.code === 128) return [];
   const oid = ref.bytes.toString().trim();
-  const { bytes } = await atStore(storage, ['log', '--reverse', '-z', '--format=%H%x00%B', oid]);
+  const { bytes } = await atStore(storage, ['log', '--reverse', '-z', '--format=%H%x00%ct%x00%B', oid]);
   const fields = bytes.toString().split('\0');
   const entries = [];
-  for (let i = 0; i + 1 < fields.length; i += 2) {
-    const data = JSON.parse(fields[i + 1]);
+  for (let i = 0; i + 2 < fields.length; i += 3) {
+    const data = JSON.parse(fields[i + 2]);
     if (data.format !== FORMAT || data.rev !== entries.length + 1) {
       throw fault('INVALID_HISTORY', 'Project history has an unexpected revision record.');
     }
-    entries.push({ ...data, oid: fields[i] });
+    entries.push({ ...data, oid: fields[i], at: Number(fields[i + 1]) * 1000 });
   }
   if (entries.at(-1)?.oid !== oid) throw fault('INVALID_HISTORY', 'Project history is incomplete.');
   return entries;
@@ -148,7 +150,9 @@ function checkCandidate(base, changes) {
     if (entry === null) candidate.delete(name);
     else candidate.set(name, entry);
   }
-  checkedEntries(Object.fromEntries(candidate));
+  const tree = Object.fromEntries(candidate);
+  checkedEntries(tree);
+  return tree;
 }
 
 export async function checkIgnoredPaths(baseline, changes) {
@@ -170,6 +174,20 @@ function atOrAfter(names, value) {
     else high = mid;
   }
   return low;
+}
+
+// Look ahead across an independent series before publishing its first save.
+// Any later file/directory conflict keeps the whole sequence on one line.
+function overlaps(changed, following) {
+  const paths = new Set(changed);
+  const sorted = changed.sort();
+  return following.some(name => {
+    if (paths.has(name)) return true;
+    for (let i = name.indexOf('/'); i !== -1; i = name.indexOf('/',i+1))
+      if (paths.has(name.slice(0,i))) return true;
+    const prefix = name + '/';
+    return sorted[atOrAfter(sorted, prefix)]?.startsWith(prefix);
+  });
 }
 
 function overlay(base, head, changes) {
@@ -201,8 +219,22 @@ function overlay(base, head, changes) {
   const supersededPaths = [...affected].filter((name) => !entriesEqual(baseFiles.get(name), headFiles.get(name))
     && !entriesEqual(headFiles.get(name), files.get(name))).sort();
   const tree = Object.fromEntries(files);
-  checkedEntries(tree);
   return { tree, supersededPaths };
+}
+
+// Git stores one ordered, append-only journal for pack transport. The tree of a
+// commit belongs to its logical line, which may differ from its Git parent.
+function latest(entries, line = 0) {
+  return entries.findLast(entry => (entry.line ?? 0) === line);
+}
+
+async function append(storage, tip, parent, tree, metadata, parentTree) {
+  const previous = tip.rev === parent.rev && parentTree ? parentTree : await readTree(storage, tip.oid);
+  return publish(storage, tip.oid, treeDifference(previous, tree), {
+    format: FORMAT, rev: tip.rev + 1,
+    ...(parent.rev !== tip.rev && { parentRev: parent.rev }),
+    ...metadata,
+  });
 }
 
 function history(storage) {
@@ -210,29 +242,57 @@ function history(storage) {
     storage,
     async head(rev) {
       const revisions = await records(storage);
-      const entry = rev === undefined ? revisions.at(-1) : revisions[rev - 1];
+      const entry = rev === undefined ? latest(revisions) : revisions[rev - 1];
       if (!entry || (rev !== undefined && entry.rev !== rev)) {
         throw fault('UNKNOWN_BASE', 'The requested project revision does not exist.');
       }
       return { rev: entry.rev, oid: entry.oid, tree: await readTree(storage, entry.oid) };
     },
 
-    async acceptSource(head, tree, author) {
+    async acceptSource(head, tree, author, forceBaseline = false) {
       const patch = treeDifference(head.tree, Object.fromEntries(checkedEntries(tree)));
-      if (!Object.keys(patch).length) return head;
-      const result = await publish(storage, head.oid, patch, {
-        format: FORMAT, rev: head.rev + 1, actor: identity(author, 'author'), baseRev: head.rev,
+      if (!Object.keys(patch).length && !forceBaseline) return head;
+      const tip = (await records(storage)).at(-1);
+      const result = await append(storage, tip, head, tree, {
+        actor: identity(author, 'author'), baseRev: head.rev,
         paths: Object.keys(patch), supersededPaths: [],
       });
       if (!result) throw fault('HISTORY_WRITE', 'Project history changed during startup.');
       return {...head, rev:result.rev, oid:result.oid, tree};
     },
 
+    async entryPage(oid) {
+      // A visible thumbnail should never decode the entire project or its assets.
+      if (!/^[a-f0-9]{40}$/.test(oid)) return;
+      const object = oid + ':index.html';
+      const size = await atStore(storage, ['cat-file', '-s', object], [], [0,128]);
+      if (size.code || Number(size.bytes) > 96 * 1024) return;
+      const html = await atStore(storage, ['cat-file', 'blob', object], [], [0,128]);
+      if (!html.code) return html.bytes.toString('utf8');
+    },
+
     async log() {
       return (await records(storage)).map(({ format, digest, ...entry }) => entry);
     },
 
-    async submit({ id, baseRev, changes, author, ifUnchanged }, {scopeRev=1, minimumRev=1, excluded=new Set(), originalRules}={}) {
+    async promote({ sourceRev, mainRev, author, minimumRev = 1 }) {
+      return inOrder(storage, async () => {
+        const entries = await records(storage);
+        const main = latest(entries), source = entries[sourceRev - 1];
+        if (!source || source.rev < minimumRev || main.rev !== mainRev || sourceRev === mainRev)
+          throw fault('STALE_VERSION', 'The selected version or Main has changed.');
+        const tree = await readTree(storage, source.oid);
+        const patch = treeDifference(await readTree(storage, main.oid), tree);
+        const result = await append(storage, entries.at(-1), main, tree, {
+          actor: identity(author, 'author'), baseRev: mainRev, sourceRev,
+          paths: Object.keys(patch), supersededPaths: [],
+        });
+        if (!result) throw fault('STALE_VERSION', 'The project changed during promotion.');
+        return receipt(result);
+      });
+    },
+
+    async submit({ id, baseRev, changes, author, pinned = false, title, ifUnchanged, recovered = false, caption, savedAt, followingPaths }, {scopeRev=1, minimumRev=1, excluded=new Set(), originalRules}={}) {
       id = identity(id, 'submission ID');
       author = identity(author, 'author');
       if (!Number.isSafeInteger(baseRev) || baseRev < minimumRev) {
@@ -240,7 +300,10 @@ function history(storage) {
       }
       const patch = checkedEntries(changes, { changes: true });
       if (!patch.length) throw fault('INVALID_SUBMISSION', 'The submission contains no changes.');
-      const digest = submissionDigest(baseRev, patch, author, ifUnchanged);
+      if (title !== undefined && (identity(title, 'title').length > 72 || title !== title.trim()))
+        throw fault('INVALID_SUBMISSION', 'Use a short change title.');
+      // A retry after a lost acknowledgement may be the first request marked recovered.
+      const digest = submissionDigest(baseRev, patch, author, pinned, title, ifUnchanged);
 
       return inOrder(storage, async () => {
         for (;;) {
@@ -252,34 +315,49 @@ function history(storage) {
           }
           const base = revisions[baseRev - 1];
           if (!base) throw fault('UNKNOWN_BASE', 'The base revision does not exist.');
-          const head = revisions.at(-1);
+          const tip = revisions.at(-1);
+          // A turn already in progress when Main is replaced must not silently
+          // merge its old files into the replacement.
+          const separate = pinned || (!base.line && revisions.some(r => r.sourceRev && r.rev > baseRev));
+          const head = separate ? base : latest(revisions, base.line);
           const baseTree = await readTree(storage, base.oid);
-          checkCandidate(baseTree, patch);
+          const candidate = checkCandidate(baseTree, patch);
           if (patch.some(([name]) => name.split('/').some((_, i, parts) =>
             excluded.has(parts.slice(0, i + 1).join('/'))))) throw fault('FORBIDDEN_PATH', 'Excluded project path.');
           if (originalRules) await checkIgnoredPaths(originalRules, patch);
           await checkIgnoredPaths(baseRev === scopeRev ? baseTree : await readTree(storage, revisions[scopeRev-1].oid), patch);
           const headTree = base.oid === head.oid ? baseTree : await readTree(storage, head.oid);
-          // Check on every retry under the same ordering as the commit.
-          if (ifUnchanged && patch.some(([name]) => !entriesEqual(
-              Object.hasOwn(baseTree,name) ? baseTree[name] : null,
-              Object.hasOwn(headTree,name) ? headTree[name] : null))) {
-            throw fault('STALE_FILE', 'The selected file changed after the edit started.');
-          }
-          const { tree, supersededPaths } = overlay(baseTree, headTree, patch);
-          // A concurrent creation can also turn a file into a directory or vice versa.
-          if (ifUnchanged && supersededPaths.length) throw fault('STALE_FILE', 'A related path changed.');
-          if (ifUnchanged && head.oid !== base.oid) {
-            try { await checkIgnoredPaths(headTree, patch); }
-            catch (error) {
-              if (error.code === 'FORBIDDEN_PATH') throw fault('STALE_FILE', 'The project ignores this path now.');
-              throw error;
+          const merged = overlay(baseTree, headTree, patch);
+          // Keep the whole offline edit together if any path would displace newer work.
+          const fork = separate || (recovered && (merged.supersededPaths.length > 0 ||
+            (followingPaths?.length && overlaps(Object.keys(treeDifference(baseTree, headTree)), followingPaths))));
+          const line = fork ? tip.rev + 1 : base.line;
+          // A recovered collision gets its own version. A live collision must go to review.
+          if (!fork && ifUnchanged) {
+            // Check on every retry under the same ordering as the commit.
+            if (patch.some(([name]) => !entriesEqual(
+                Object.hasOwn(baseTree,name) ? baseTree[name] : null,
+                Object.hasOwn(headTree,name) ? headTree[name] : null))) {
+              throw fault('STALE_FILE', 'The selected file changed after the edit started.');
+            }
+            const { supersededPaths } = merged;
+            // A concurrent creation can also turn a file into a directory or vice versa.
+            if (supersededPaths.length) throw fault('STALE_FILE', 'A related path changed.');
+            if (head.oid !== base.oid) {
+              try { await checkIgnoredPaths(headTree, patch); }
+              catch (error) {
+                if (error.code === 'FORBIDDEN_PATH') throw fault('STALE_FILE', 'The project ignores this path now.');
+                throw error;
+              }
             }
           }
-          const result = await publish(storage, head.oid, treeDifference(headTree, tree), {
-            format: FORMAT, rev: head.rev + 1, actor: author, id, digest, baseRev,
-            paths: patch.map(([name]) => name), supersededPaths,
-          });
+          if (!fork) checkedEntries(merged.tree);
+          const result = await append(storage, tip, fork ? base : head, fork ? candidate : merged.tree, {
+            actor: author, id, digest, baseRev, ...(line && {line}), ...(title && {title}),
+            ...(caption && {caption}), ...(savedAt && {savedAt}),
+            ...(recovered && {recovered:true}), paths: patch.map(([name]) => name),
+            supersededPaths: fork ? [] : merged.supersededPaths,
+          }, fork ? baseTree : headTree);
           if (result) return receipt(result);
         }
       });

@@ -50,6 +50,13 @@ function ancestors(embed) {
   return embed ? new URL(embed.outer).origin + ' ' + new URL(embed.bridge).origin : '';
 }
 
+// The project shell only needs its own mark and typeface. The invitation
+// chooser has a different policy because it also displays a decrypted poster.
+export function brandedShell(policy, origin) {
+  const assets = new URL('/invite-brand/', origin).href;
+  return policy + '; img-src ' + assets + 'mark.png; font-src ' + assets + 'instrument-sans.ttf';
+}
+
 export async function embeddedShell(res, policy, embed) {
   const html = await readFile(new URL('../web/v2/project.html',import.meta.url),'utf8');
   const allowed = ancestors(embed);

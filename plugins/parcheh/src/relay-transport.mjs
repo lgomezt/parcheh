@@ -18,7 +18,7 @@ import {
   derivePeerSessionKeys,
 } from './relay-crypto.mjs';
 import { signDevicePayload, verifyDeviceSignature } from './device-identity.mjs';
-import { checkRelay, registrationRequest } from './relay-health.mjs';
+import { checkRelay, connectionError, registrationRequest } from './relay-health.mjs';
 import { exportPack } from './git-pack.mjs';
 
 const CHUNK_SIZE = 48 * 1024;
@@ -518,7 +518,7 @@ export async function connectGuestRelay(options) {
     return await openGuestRelay(options);
   } catch (error) {
     if (!(error instanceof RelayOpenError)) throw error;
-    throw new Error('The parcheh relay responded, but the live connection failed twice. Try a network that allows WebSockets, then reopen the same link.');
+    throw connectionError('The parcheh relay responded, but the live connection failed twice. Try a network that allows WebSockets, then reopen the same link.');
   }
 }
 
@@ -568,7 +568,7 @@ function openGuestRelay({
     }
     function connectionFailed() {
       failHandshake(opened
-        ? new Error('Connected to the parcheh relay, but the room did not finish connecting. Try the same link again.')
+        ? connectionError('Connected to the parcheh relay, but the room did not finish connecting. Try the same link again.')
         : new RelayOpenError());
     }
     const deadline = setTimeout(connectionFailed, 15000);
@@ -622,7 +622,7 @@ function openGuestRelay({
       closed = true;
       clearTimeout(deadline);
       for (const [, p] of pendingRpcs) {
-        p.reject(new Error('Tunnel connection closed.'));
+        p.reject(connectionError('Tunnel connection closed.'));
       }
       pendingRpcs.clear();
     });
@@ -645,7 +645,7 @@ function openGuestRelay({
         let notice;
         try { notice = JSON.parse(decoded.payload.toString('utf8')); } catch { return; }
         if (notice.type === 'host.offline') {
-          failHandshake(new Error('The room host is offline. Ask them to reopen the room, then try again.'));
+          failHandshake(connectionError('The room host is offline. Ask them to reopen the room, then try again.'));
         }
         return;
       }
@@ -797,8 +797,9 @@ function openGuestRelay({
     });
 
     const clientInterface = {
+      connectionId: randomUUID(),
       rpc(endpoint, memberToken, body) {
-        if (closed) return Promise.reject(new Error('Relay tunnel is closed.'));
+        if (closed) return Promise.reject(connectionError('Relay tunnel is closed.'));
         const id = randomUUID();
         const payloadBuf = Buffer.from(JSON.stringify({ id, endpoint, memberToken, body }), 'utf8');
         const sealed = sealChaCha(peerToHostKey, payloadBuf);
